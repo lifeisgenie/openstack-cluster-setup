@@ -18,6 +18,8 @@ public enum Role: String, Codable, Sendable {
     }
     /// VIP를 갖고, SSH/파일 전송에 쓰는 네트워크인지
     public var isManagement: Bool { self == .ops || self == .portal }
+    /// Uplink는 안쪽 클러스터의 외부망 브리지에 물리므로 IP를 할당하지 않는다.
+    public var hasIP: Bool { self != .ovs }
 }
 
 public struct NetworkSpec: Codable, Identifiable, Equatable, Sendable {
@@ -29,7 +31,24 @@ public struct NetworkSpec: Codable, Identifiable, Equatable, Sendable {
     public var securityGroupID: String?
     /// VM 순서대로의 고정 IP. 빈 문자열이면 자동 할당.
     public var ips: [String]
+    /// 관리망에서만 쓴다. port security가 켜져 있을 때 VIP를 VM 포트의 allowed_address_pairs에 등록할지.
+    public var allowVIP = true
     public var id: String { role.rawValue }
+}
+
+extension NetworkSpec {
+    /// 이전 버전이 저장한 설정에는 나중에 생긴 항목이 없으므로 기본값으로 채운다.
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        role = try c.decode(Role.self, forKey: .role)
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        networkID = try c.decodeIfPresent(String.self, forKey: .networkID)
+        subnetID = try c.decodeIfPresent(String.self, forKey: .subnetID)
+        portSecurity = try c.decode(Bool.self, forKey: .portSecurity)
+        securityGroupID = try c.decodeIfPresent(String.self, forKey: .securityGroupID)
+        ips = try c.decode([String].self, forKey: .ips)
+        allowVIP = try c.decodeIfPresent(Bool.self, forKey: .allowVIP) ?? true
+    }
 }
 
 /// 같은 사양을 쓰는 VM 묶음. Engine은 1개, Portal은 deploy/master 2개.
@@ -102,6 +121,7 @@ public struct PortPlan: Equatable, Sendable {
     public var portSecurity: Bool
     public var securityGroupID: String?
     public var vmName: String?   // nil이면 VIP
+    public var allowVIP = false
 }
 
 public struct VolumePlan: Equatable, Sendable {
@@ -159,8 +179,11 @@ public struct Plan: Sendable {
                 name: vm.name, flavorID: g.flavorID ?? "",
                 ports: nets.map {
                     PortPlan(name: portName($0.role), role: $0.role, networkID: $0.networkID ?? "",
-                             subnetID: $0.subnetID, ip: $0.ips.indices.contains(i) ? $0.ips[i] : "",
-                             portSecurity: $0.portSecurity, securityGroupID: $0.securityGroupID, vmName: vm.name)
+                             subnetID: $0.role.hasIP ? $0.subnetID : nil,
+                             ip: $0.role.hasIP && $0.ips.indices.contains(i) ? $0.ips[i] : "",
+                             portSecurity: $0.portSecurity, securityGroupID: $0.securityGroupID, vmName: vm.name,
+                             // VIP를 넘겨받는 VM만: Engine 전체, Portal은 master만
+                             allowVIP: $0.allowVIP && $0.role.isManagement && vm.group != "deploy")
                 },
                 osVolume: VolumePlan(name: s.mode == .engine ? "\(s.owner)-os-vol\(n)" : "\(vm.name)-os-vol",
                                      size: g.osSize, imageID: s.imageID ?? "", type: s.osVolumeType),
@@ -178,7 +201,9 @@ public enum Commands {
 
     public static func port(_ p: PortPlan, plan: Plan, vipIP: String?) -> [String] {
         var a = ["openstack", "port", "create", "--network", p.networkID]
-        if !p.ip.isEmpty || p.subnetID != nil {
+        if !p.role.hasIP {
+            a.append("--no-fixed-ip")
+        } else if !p.ip.isEmpty || p.subnetID != nil {
             var parts: [String] = []
             if let s = p.subnetID { parts.append("subnet=\(s)") }
             if !p.ip.isEmpty { parts.append("ip-address=\(p.ip)") }
@@ -186,10 +211,7 @@ public enum Commands {
         }
         if p.portSecurity {
             if let sg = p.securityGroupID { a += ["--security-group", sg] }
-            // VIP를 넘겨받을 수 있는 VM: Engine 전체, Portal은 master만
-            if let vipIP, let vm = p.vmName, p.role.isManagement, !vm.hasSuffix("-deploy") {
-                a += ["--allowed-address", "ip-address=\(vipIP)"]
-            }
+            if let vipIP, p.allowVIP { a += ["--allowed-address", "ip-address=\(vipIP)"] }
         } else {
             a += ["--no-security-group", "--disable-port-security"]
         }
@@ -205,13 +227,13 @@ public enum Commands {
         return a + ["--property", "\(envKey)=\(plan.env)", "--property", "\(runKey)=\(plan.runID)", "-f", "json", v.name]
     }
 
-    public static func server(_ vm: VMPlan, plan: Plan, userData: String?, id: (String) -> String) -> [String] {
+    public static func server(_ vm: VMPlan, plan: Plan, userData: String?, ports: [PortPlan]? = nil, id: (String) -> String) -> [String] {
         var a = ["openstack", "server", "create", "--flavor", vm.flavorID, "--volume", id(vm.osVolume.name)]
         for (i, v) in vm.dataVolumes.enumerated() {
             let dev = "vd" + String(UnicodeScalar(UInt8(98 + i)))   // vdb, vdc, ...
             a += ["--block-device-mapping", "\(dev)=\(id(v.name)):volume::false"]
         }
-        for p in vm.ports { a += ["--nic", "port-id=\(id(p.name))"] }
+        for p in ports ?? vm.ports { a += ["--nic", "port-id=\(id(p.name))"] }
         if let k = plan.keypair { a += ["--key-name", k] }
         if let z = plan.zone { a += ["--availability-zone", z] }
         if plan.configDrive { a += ["--config-drive", "true"] }

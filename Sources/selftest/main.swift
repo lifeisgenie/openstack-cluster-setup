@@ -40,10 +40,25 @@ let cmds = Commands.preview(p, withPassword: false)
 check(!cmds[1].contains("--allowed-address") && cmds[2].contains("--allowed-address"), "VIP 허용은 master에만")
 let ec = Commands.preview(e, withPassword: false)
 check(ec[2].contains("--disable-port-security") && ec[1].contains("--allowed-address"), "ovs는 port security 끔, ops는 VIP 허용")
+check(ec[2].contains("--no-fixed-ip") && !ec[1].contains("--no-fixed-ip"), "ovs 포트는 IP 없음")
+var noVIP = engine(); noVIP.networks[0].allowVIP = false
+check(!Commands.preview(Plan(noVIP), withPassword: false).contains { $0.contains("--allowed-address") }, "VIP 자동 등록 끄기")
+var noSec = engine(); noSec.networks[0].portSecurity = false
+check(!Commands.preview(Plan(noSec), withPassword: false).contains { $0.contains("--allowed-address") }, "port security 끄면 VIP 등록 안 함")
+var stale = engine(); stale.networks[1].ips[0] = "10.20.0.9"; stale.networks[1].subnetID = "sub-net-ovs"
+check(Plan(stale).vms[0].ports[1].ip.isEmpty && Plan(stale).vms[0].ports[1].subnetID == nil, "저장된 ovs IP 무시")
+let oldJSON = #"{"role":"ops","enabled":true,"portSecurity":true,"ips":["","",""]}"#
+check((try? JSONDecoder().decode(NetworkSpec.self, from: Data(oldJSON.utf8)))?.allowVIP == true, "0.1.x 설정 읽기")
 check(!SetupSpec.isValidOwner("sj;rm") && !SetupSpec.isValidOwner("한") && !SetupSpec.isValidOwner("a\n") && SetupSpec.isValidOwner("sjhan"), "소유자 이름 검사")
 check(Shell.quote("a'b $x") == "'a'\\''b $x'", "셸 따옴표")
 check(IPv4.contains(cidr: "10.1.0.0/23", ip: "10.1.1.9") && !IPv4.contains(cidr: "10.1.0.0/24", ip: "10.1.1.9"), "CIDR")
 check(IPv4.parse("10.0.0.256") == nil && IPv4.parse("10.0.0") == nil, "잘못된 IP")
+
+check(Updates.isNewer("v0.3.0", than: "0.2.0") && Updates.isNewer("0.10.0", than: "0.9.9") && Updates.isNewer("1.0", than: "0.9"), "새 버전 비교")
+check(!Updates.isNewer("0.3.0", than: "0.3") && !Updates.isNewer("0.2.9", than: "0.3.0") && !Updates.isNewer("nightly", than: "0.1.0") && !Updates.isNewer("1.-2", than: "0.1"), "같거나 이전이거나 이상한 버전은 무시")
+if let want = ProcessInfo.processInfo.environment["OCS_TEST_LATEST"] {
+    do { let v = try await Updates.latest(); check(v == want, "GitHub 최신 버전", v) } catch { check(false, "GitHub 최신 버전", error.localizedDescription) }
+}
 
 func integration(_ port: Int) async throws {
     let login = Login(host: "127.0.0.1", port: port)
@@ -65,8 +80,9 @@ func integration(_ port: Int) async throws {
 
     let os = OpenStack(ssh: ssh, env: CloudEnv(openrc: rcs[0]))
     var inv = try await os.inventory()
-    check(inv.warnings.isEmpty && inv.flavors.count == 2 && inv.images.count == 1 && inv.networks.count == 3, "목록 조회", "\(inv.warnings)")
+    check(inv.warnings.isEmpty && inv.flavors.count == 2 && inv.images.map(\.format) == ["iso", "raw", "qcow2"] && inv.networks.count == 3, "목록 조회", "\(inv.warnings)")
 
+    check(inv.projectName == "admin" && inv.securityGroups.map(\.id) == ["sg1"], "openrc의 프로젝트와 그 보안 그룹", inv.projectName)
     if part == "build" {
     var spec = engine()
     spec.groups[0].dataSizes = [100, 200]; spec.vipIP = "10.10.0.200"; spec.networks[0].ips[0] = "10.10.0.201"
@@ -101,6 +117,25 @@ func integration(_ port: Int) async throws {
 
     }
     if part == "portal" {
+    // team-project로 바꾸면 VM, 포트, 볼륨이 모두 그 프로젝트에 생긴다. Nova가 IP 없는 포트를 거부하는 경우도 함께 본다.
+    let te = OpenStack(ssh: ssh, env: CloudEnv(openrc: rcs[0], projectID: "p-te"))
+    var tinv = try await te.inventory()
+    check(tinv.projectName == "team-project" && tinv.securityGroups.map(\.id) == ["sg2"], "프로젝트 전환", tinv.projectName)
+    _ = try await ssh.run("touch /tmp/oldnova")
+    var ts = engine(); ts.owner = "tester"
+    try await te.build(Plan(ts), rootPassword: "x") { _, _, _ in }
+    _ = try await ssh.run("rm /tmp/oldnova")
+    let raw = try JSONSerialization.jsonObject(with: Data(try await ssh.run("cat /tmp/state.json").out.utf8)) as! [String: Any]
+    let rows = ["server", "port", "volume"].flatMap { raw[$0] as! [[String: Any]] }
+    check(rows.count == 19 && rows.allSatisfy { $0["proj"] as? String == "p-te" }, "모든 리소스가 같은 프로젝트", "\(rows.count)")
+    let tn = (raw["server"] as! [[String: Any]])[0]["nics"] as! [String]
+    let tp = raw["port"] as! [[String: Any]]
+    check(tn.count == 3 && tp.first { $0["id"] as? String == tn[2] }?["ip"] as? String == "", "이전 Nova: ovs는 부팅 후 연결")
+    inv = try await os.inventory()
+    check(inv.environments.isEmpty, "다른 프로젝트의 환경은 보이지 않음", "\(inv.environments.keys)")
+    tinv = try await te.inventory()
+    try await te.delete(tinv.environments["tester-engine"] ?? [])
+
     // 이미 있는 환경 하나 + 실패 → 이번 실행만 정리
     try await os.build(Plan(engine()), rootPassword: nil) { _, _, _ in }
     _ = try await ssh.run("echo sjhan-master2-os-vol > /tmp/fail")

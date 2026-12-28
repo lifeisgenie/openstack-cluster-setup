@@ -5,6 +5,12 @@ public struct Item: Identifiable, Hashable, Sendable {
     public var name: String
     public var detail = ""
 }
+public struct ImageInfo: Identifiable, Hashable, Sendable {
+    public var id, name: String
+    /// raw, qcow2, iso 등. 서버가 알려주지 않으면 빈 문자열.
+    public var format: String
+    public var bytes: Int
+}
 public struct Flavor: Identifiable, Hashable, Sendable {
     public var id, name: String
     public var vcpus, ram, disk: Int
@@ -18,12 +24,17 @@ public struct Resource: Identifiable, Hashable, Sendable {
     public var id, name, status: String
     public var ips: [String] = []
     public var env: String?, run: String?, vm: String?
+    /// 지금 쓰는 프로젝트의 것인지. admin은 다른 프로젝트의 포트까지 보인다.
+    public var own = true
 }
 
 /// 서버에서 읽어 온 선택지와 기존 리소스
 public struct Inventory: Sendable {
     public var flavors: [Flavor] = []
-    public var images: [Item] = []
+    /// openrc 또는 화면에서 고른, 모든 리소스를 만들 프로젝트
+    public var projectID = ""
+    public var projects: [Item] = []
+    public var images: [ImageInfo] = []
     public var networks: [Item] = []
     public var subnets: [Subnet] = []
     public var volumeTypes: [Item] = []
@@ -39,14 +50,16 @@ public struct Inventory: Sendable {
 
     static let resourceQueries: [(key: String, args: String)] = [
         ("server", "server list --long"), ("port", "port list --long"), ("volume", "volume list --long"),
+        ("own port", "port list --project \"$OCS_PROJECT\" -c ID"),
     ]
     static let queries: [(key: String, args: String)] = [
-        ("flavor", "flavor list"), ("image", "image list"), ("network", "network list"), ("subnet", "subnet list"),
+        ("flavor", "flavor list"), ("image", "image list --long"), ("network", "network list"), ("subnet", "subnet list"),
         ("volume type", "volume type list"), ("zone", "availability zone list --compute"),
         ("keypair", "keypair list"), ("security group", "security group list"), ("limits", "limits show --absolute"),
+        ("project", "project list --my-projects"),
     ] + resourceQueries
     /// 이것들이 실패하면 진행할 수 없다. 기존 리소스를 못 읽으면 이름 중복 검사가 무의미해진다.
-    static let required: Set<String> = ["flavor", "image", "network", "server", "port", "volume"]
+    static let required: Set<String> = ["flavor", "image", "network", "server", "port", "volume", "own port"]
 
     /// CLI가 느리므로 4개씩 동시에 조회하는 스크립트
     static func script(_ qs: [(key: String, args: String)]) -> String {
@@ -84,14 +97,18 @@ public struct Inventory: Sendable {
         return (rows, warnings)
     }
 
-    static func parse(_ out: String) throws -> Inventory {
+    static func parse(_ out: String, projectID: String) throws -> Inventory {
         let (r, w) = try sections(out, queries)
         var v = Inventory()
         v.warnings = w
+        v.projectID = projectID
         v.flavors = (r["flavor"] ?? []).map {
             Flavor(id: str($0["ID"]), name: str($0["Name"]), vcpus: int($0["VCPUs"]), ram: int($0["RAM"]), disk: int($0["Disk"]))
         }.sorted { ($0.vcpus, $0.ram, $0.name) < ($1.vcpus, $1.ram, $1.name) }
-        v.images = items(r["image"]).filter { $0.detail.isEmpty || $0.detail.lowercased() == "active" }
+        v.images = (r["image"] ?? []).filter { ["", "active"].contains(str($0["Status"]).lowercased()) }.map {
+            ImageInfo(id: str($0["ID"]), name: str($0["Name"]), format: str($0["Disk Format"]).lowercased(), bytes: int($0["Size"]))
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        v.projects = items(r["project"])
         v.networks = items(r["network"])
         v.subnets = (r["subnet"] ?? []).map {
             Subnet(id: str($0["ID"]), name: str($0["Name"]), networkID: str($0["Network"]), cidr: str($0["Subnet"]))
@@ -99,19 +116,26 @@ public struct Inventory: Sendable {
         v.volumeTypes = items(r["volume type"])
         v.zones = Array(Set((r["zone"] ?? []).filter { str($0["Zone Status"]) != "not available" }.map { str($0["Zone Name"]) })).sorted()
         v.keypairs = (r["keypair"] ?? []).map { str($0["Name"]) }.sorted()
-        v.securityGroups = items(r["security group"])
+        // admin에게는 모든 프로젝트의 보안 그룹이 보인다. 이 프로젝트 것만 남긴다.
+        v.securityGroups = items((r["security group"] ?? []).filter { [ "", projectID ].contains(str($0["Project"])) })
         for l in r["limits"] ?? [] { v.limits[str(l["Name"])] = int(l["Value"]) }
         v.resources = resources(r)
         return v
     }
 
     static func resources(_ r: [String: [[String: Any]]]) -> [Resource] {
+        let ownPorts = Set((r["own port"] ?? []).map { str($0["ID"]) })
         func make(_ k: Resource.Kind, _ row: [String: Any], _ meta: Any?, _ ips: Any?) -> Resource {
             Resource(kind: k, id: str(row["ID"]), name: str(row["Name"]), status: str(row["Status"]), ips: findIPs(ips),
                      env: tag(meta, Commands.envKey), run: tag(meta, Commands.runKey), vm: tag(meta, Commands.vmKey))
         }
         return (r["server"] ?? []).map { make(.server, $0, $0["Properties"], $0["Networks"]) }
-            + (r["port"] ?? []).map { make(.port, $0, $0["Tags"], $0["Fixed IP Addresses"]) }
+            + (r["port"] ?? []).map { row in
+                var p = make(.port, row, row["Tags"], row["Fixed IP Addresses"])
+                // 다른 프로젝트의 포트는 IP 중복 검사에만 쓴다. 환경 목록이나 삭제 대상이 되면 안 된다.
+                if !ownPorts.contains(p.id) { p.own = false; p.env = nil; p.run = nil; p.vm = nil }
+                return p
+            }
             + (r["volume"] ?? []).map { make(.volume, $0, $0["Properties"], nil) }
     }
 
@@ -176,6 +200,7 @@ public struct Inventory: Sendable {
         var used = Set(resources.filter { $0.kind == .port }.flatMap(\.ips))
         for n in s.networks where n.enabled {
             guard let net = n.networkID else { e.append("\(n.role.title) 네트워크를 선택하세요."); continue }
+            guard n.role.hasIP else { continue }
             let cidrs = subnets.filter { $0.networkID == net && (n.subnetID == nil || $0.id == n.subnetID) }.map(\.cidr)
             for ip in (n.role.isManagement ? [s.vipIP] : []) + n.ips where !ip.isEmpty {
                 if IPv4.parse(ip) == nil { e.append("\(ip): IP 형식이 아닙니다.") }
@@ -187,7 +212,7 @@ public struct Inventory: Sendable {
         guard SetupSpec.isValidOwner(s.owner) else { return e }
         let plan = Plan(s)
         func clash(_ k: Resource.Kind, _ names: [String]) {
-            let have = Set(resources.filter { $0.kind == k }.map(\.name))
+            let have = Set(resources.filter { $0.kind == k && $0.own }.map(\.name))
             for n in names where have.contains(n) { e.append("\(n): 같은 이름의 \(k.rawValue)이(가) 이미 있습니다.") }
         }
         clash(.server, plan.vms.map(\.name)); clash(.port, plan.ports.map(\.name)); clash(.volume, plan.volumes.map(\.name))
@@ -204,6 +229,17 @@ public struct Inventory: Sendable {
         quota("볼륨", "maxTotalVolumes", "totalVolumesUsed", plan.volumes.count)
         quota("볼륨 용량(GB)", "maxTotalVolumeGigabytes", "totalGigabytesUsed", plan.totalGB)
         return e
+    }
+
+    public var projectName: String { projects.first { $0.id == projectID }?.name ?? projectID }
+
+    /// 만들 수는 있지만 알고 넘어가야 하는 것
+    public func cautions(_ s: SetupSpec) -> [String] {
+        var c: [String] = []
+        if let i = images.first(where: { $0.id == s.imageID }), i.format == "iso" {
+            c.append("\(i.name)은(는) ISO 설치 이미지입니다. OS가 설치된 디스크가 아니라 설치 화면으로 부팅됩니다.")
+        }
+        return c
     }
 
     /// 저장해 둔 설정 중 이 서버에 더는 없는 선택을 비운다.

@@ -20,7 +20,10 @@ VM당 데이터 볼륨이 2개 이상이면 `sjhan-data-vol1-1`, `sjhan-data-vol
 ## 기능
 
 - 만들기 전 이름/IP 중복, 서브넷 범위, 쿼터 검사와 실행할 명령 미리보기
-- VIP를 ops 포트(Portal은 master 포트)의 허용 주소로 자동 등록, ovs 포트는 port security 해제(변경 가능)
+- 프로젝트, 이미지(raw/qcow2/iso 표시), 인스턴스 유형, 네트워크, 서브넷, 보안 그룹, 키페어를 검색해서 선택
+- VM, 포트, 볼륨을 모두 같은 프로젝트에 생성. 기본은 openrc의 프로젝트이고 화면에서 바꿀 수 있음
+- ops 포트(Portal은 master 포트)에 VIP를 `allowed_address_pairs`로 자동 등록 (끌 수 있음)
+- ovs 포트는 IP 없이 만들고 port security 해제. Nova Xena 이하에서는 VM을 부팅한 뒤 연결
 - 실패하거나 중단하면 이번 실행에서 만든 것만 정리
 - 이 앱이 만든 환경만 모아 보고 한 번에 삭제 (`ocs_env` 태그/속성으로 구분)
 - Ansible 파일이나 폴더를 끌어다 놓아 VM으로 전송 (물리 서버 경유 가능)
@@ -31,12 +34,15 @@ VM당 데이터 볼륨이 2개 이상이면 `sjhan-data-vol1-1`, `sjhan-data-vol
 
 macOS 14 이상 (Apple Silicon, Intel)
 
-1. `scripts/package.sh`로 DMG를 만들고(Command Line Tools 필요), 열어서 앱을 응용 프로그램 폴더로 옮깁니다.
+1. [Releases](https://github.com/lifeisgenie/openstack-cluster-setup/releases/latest)에서 DMG를 받아 열고, 앱을 응용 프로그램 폴더로 옮깁니다.
 2. Apple 공증을 받지 않은 앱이라 처음에는 경고가 뜹니다. 터미널에서 아래 명령을 한 번 실행합니다.
 
 ```bash
 xattr -dr com.apple.quarantine "/Applications/OpenStack Cluster Setup.app"
 ```
+
+새 버전이 나오면 앱 위쪽에 알림이 뜹니다. 새 DMG를 받아 같은 방법으로 교체하세요. 서버 목록과 설정은 유지됩니다.
+알림을 위해 하루 한 번 GitHub의 공개 Releases 정보를 읽으며, 서버나 사용자 정보는 보내지 않습니다.
 
 ## 저장되는 정보
 
@@ -49,5 +55,5 @@ xattr -dr com.apple.quarantine "/Applications/OpenStack Cluster Setup.app"
 ```bash
 swift build               # Xcode 없이 Command Line Tools만으로 빌드
 scripts/test.sh           # Docker로 가짜 서버를 띄워 전체 테스트
-scripts/package.sh 0.1.0  # dist/에 DMG 생성
+scripts/package.sh 0.3.0  # dist/에 DMG 생성
 ```

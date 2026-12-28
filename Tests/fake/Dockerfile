@@ -6,7 +6,7 @@ RUN apt-get update -qq && apt-get install -y -qq openssh-server openssl >/dev/nu
 RUN echo 'root:test-only' | chpasswd \
  && printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/00-test.conf \
  && echo 'export PATH=/usr/local/bin:$PATH; echo "welcome banner"' > /root/.bash_profile \
- && printf 'export OS_AUTH_URL=http://fake:5000/v3\n' > /root/contrabass-openrc
+ && printf 'export OS_AUTH_URL=http://fake:5000/v3\nexport OS_PROJECT_NAME=admin\n' > /root/contrabass-openrc
 COPY openstack /usr/local/bin/openstack
 RUN chmod +x /usr/local/bin/openstack
 CMD ["/usr/sbin/sshd", "-D", "-e"]

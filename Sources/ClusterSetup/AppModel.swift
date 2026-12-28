@@ -77,6 +77,33 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: 업데이트
+
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    @Published var newVersion: String?
+    @Published var updateMessage: String?
+
+    /// 앱을 켤 때는 하루 한 번만, 실패해도 조용히 넘어간다. 메뉴에서 누르면 바로 확인하고 결과를 알린다.
+    func checkUpdate(manual: Bool) {
+        let d = UserDefaults.standard
+        func offer(_ v: String) { if Updates.isNewer(v, than: Self.version) { newVersion = v } }
+        if !manual {
+            if let known = d.string(forKey: "latestVersion") { offer(known) }
+            if let last = d.object(forKey: "updateCheckedAt") as? Date, (0..<86400).contains(Date().timeIntervalSince(last)) { return }
+        }
+        Task {
+            do {
+                let v = try await Updates.latest()
+                d.set(v, forKey: "latestVersion")
+                d.set(Date(), forKey: "updateCheckedAt")
+                offer(v)
+                if manual, newVersion == nil { updateMessage = "최신 버전(\(Self.version))을 쓰고 있습니다." }
+            } catch {
+                if manual { updateMessage = error.localizedDescription }
+            }
+        }
+    }
+
     // MARK: 접속
 
     func connect(_ login: Login, password: String, remember: Bool) {
@@ -107,10 +134,7 @@ final class AppModel: ObservableObject {
             let o = OpenStack(ssh: ssh, env: cloud)
             inventory = try await o.inventory()
             os = o
-            if let i = servers.firstIndex(where: { $0.id == ssh.login.id }) {
-                servers[i].cloud = cloud
-                Store.save("servers", servers)
-            }
+            remember(cloud)
             spec = nil; build = nil; page = .create
             phase = .main
         }
@@ -122,6 +146,26 @@ final class AppModel: ObservableObject {
         spec = nil; build = nil; rootPassword = ""
         inventory = Inventory()
         phase = .login
+    }
+
+    /// 이후의 모든 조회와 생성이 이 프로젝트에서 실행된다.
+    func switchProject(_ id: String) {
+        guard let ssh, id != inventory.projectID, build?.running != true else { return }
+        perform("프로젝트를 바꾸는 중…") { [self] in
+            var c = cloud
+            c.projectID = id
+            let o = OpenStack(ssh: ssh, env: c)
+            let inv = try await o.inventory()   // 실패하면 이전 프로젝트를 그대로 쓴다.
+            os = o; cloud = c; inventory = inv
+            spec = spec.map(inv.pruned)
+            remember(c)
+        }
+    }
+
+    private func remember(_ c: CloudEnv) {
+        guard let i = servers.firstIndex(where: { $0.id == login?.id }) else { return }
+        servers[i].cloud = c
+        Store.save("servers", servers)
     }
 
     func refresh() {

@@ -4,7 +4,11 @@ public struct CloudEnv: Codable, Equatable, Sendable {
     public var openrc: String
     /// openrc 전에 실행할 명령. 예: source /opt/venv/bin/activate
     public var before: String
-    public init(openrc: String, before: String = "") { self.openrc = openrc; self.before = before }
+    /// nil이면 openrc에 적힌 프로젝트를 그대로 쓴다.
+    public var projectID: String?
+    public init(openrc: String, before: String = "", projectID: String? = nil) {
+        self.openrc = openrc; self.before = before; self.projectID = projectID
+    }
 }
 
 public struct StepState: Identifiable, Sendable {
@@ -28,12 +32,18 @@ public final class OpenStack: Sendable {
     }
 
     private var prelude: String {
+        // 포트, 볼륨, VM의 프로젝트가 서로 다르면 Nova가 PortNotUsable로 거부한다.
+        // 그래서 명령마다가 아니라 여기서 한 번만 정하고, 모든 명령이 같은 프로젝트로 실행되게 한다.
+        let scope = env.projectID.map {
+            "unset OS_PROJECT_NAME OS_TENANT_NAME OS_TENANT_ID OS_PROJECT_DOMAIN_ID OS_PROJECT_DOMAIN_NAME OS_SYSTEM_SCOPE; export OS_PROJECT_ID=\(Shell.quote($0))"
+        } ?? ""
         let path = env.openrc.hasPrefix("~/") ? "\"$HOME\"/" + Shell.quote(String(env.openrc.dropFirst(2))) : Shell.quote(env.openrc)
         return """
         export PYTHONWARNINGS=ignore
         \(env.before)
         [ -r \(path) ] || { echo "openrc 파일을 읽을 수 없습니다: "\(path) >&2; exit 90; }
         source \(path) </dev/null >/dev/null || { echo "openrc 적용에 실패했습니다." >&2; exit 90; }
+        \(scope)
         command -v openstack >/dev/null || { echo "openstack 명령을 찾을 수 없습니다. '먼저 실행할 명령'에 가상환경 활성화 명령을 넣어 보세요." >&2; exit 91; }
 
         """
@@ -51,13 +61,21 @@ public final class OpenStack: Sendable {
 
     public func inventory() async throws -> Inventory {
         // 인증 자체가 안 되면 항목마다 실패하기 전에 원인을 바로 보여준다.
-        try await sh("openstack token issue -f value -c expires </dev/null >/dev/null", timeout: 60)
-        return try Inventory.parse(try await sh(Inventory.script(Inventory.queries)))
+        let id = try await currentProject()
+        return try Inventory.parse(try await sh("OCS_PROJECT=\(Shell.quote(id))\n" + Inventory.script(Inventory.queries)), projectID: id)
+    }
+
+    /// 지금 openrc 설정으로 실제 발급된 토큰의 프로젝트
+    func currentProject() async throws -> String {
+        let id = try await sh("openstack token issue -f value -c project_id </dev/null", timeout: 60).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { throw AppError("openrc에 프로젝트가 지정돼 있지 않습니다. OS_PROJECT_NAME을 확인하세요.") }
+        return id
     }
 
     func resources() async throws -> [Resource] {
         let q = Inventory.resourceQueries
-        return Inventory.resources(try Inventory.sections(try await sh(Inventory.script(q)), q).rows)
+        let id = try await currentProject()
+        return Inventory.resources(try Inventory.sections(try await sh("OCS_PROJECT=\(Shell.quote(id))\n" + Inventory.script(q)), q).rows)
     }
 
     private func create(_ args: [String], before: String = "") async throws -> (id: String, json: [String: Any]) {
@@ -103,7 +121,7 @@ public final class OpenStack: Sendable {
         @Sendable func makePort(_ p: PortPlan, _ vip: String?) async throws -> String {
             let r = try await create(Commands.port(p, plan: plan, vipIP: vip))
             await ids.set(p.name, r.id)
-            return Inventory.findIPs(r.json["fixed_ips"]).first ?? ""
+            return Inventory.findIPs(r.json["fixed_ips"]).first ?? (p.role.hasIP ? "" : "IP 없음")
         }
 
         // 1. VIP를 먼저 만들어야 나머지 포트에 허용 주소로 넣을 수 있다.
@@ -131,6 +149,7 @@ public final class OpenStack: Sendable {
         } failed: { update($0, .failed("상태: \($1)"), "") }
 
         // 3. VM
+        let late = IDs()   // 부팅한 뒤 IP 없는 포트를 붙여야 하는 VM
         try await each(plan.vms) { vm in
             try Task.checkCancellation()
             update(vm.name, .running, "")
@@ -139,9 +158,18 @@ public final class OpenStack: Sendable {
                 if let pw = rootPassword {
                     (before, file) = (Self.userDataScript(password: pw), "@UD@")
                 }
-                let args = Commands.server(vm, plan: plan, userData: file) { known[$0]! }
-                let line = Shell.join(args).replacingOccurrences(of: "@UD@", with: "\"$ud\"")
-                let out = try await self.sh(before + line + " </dev/null", timeout: 300)
+                func boot(_ ports: [PortPlan]) async throws -> String {
+                    let args = Commands.server(vm, plan: plan, userData: file, ports: ports) { known[$0]! }
+                    let line = Shell.join(args).replacingOccurrences(of: "@UD@", with: "\"$ud\"")
+                    return try await self.sh(before + line + " </dev/null", timeout: 300)
+                }
+                let out: String
+                do { out = try await boot(vm.ports) }
+                catch let e as AppError where e.message.contains("requires a FixedIP") && vm.ports.contains(where: { !$0.role.hasIP }) {
+                    // Nova Xena(24)까지는 IP 없는 포트로 부팅할 수 없다. 부팅한 뒤에 붙이는 것은 된다.
+                    out = try await boot(vm.ports.filter(\.role.hasIP))
+                    await late.set(vm.name, "")
+                }
                 guard let j = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any],
                       case let id = Inventory.str(j["id"]), !id.isEmpty else { throw AppError("VM ID를 찾지 못했습니다.") }
                 await ids.set(vm.name, id)
@@ -152,6 +180,16 @@ public final class OpenStack: Sendable {
         try await wait("server list", servers, ok: "active", minutes: 15) { name, st in
             update(name, st == "active" ? .done : .running, st)
         } failed: { update($0, .failed("상태: \($1)"), "") }
+
+        let attach = await late.map
+        try await each(plan.vms.filter { attach[$0.name] != nil }) { vm in
+            try await step(vm.name) {
+                for p in vm.ports where !p.role.hasIP {
+                    try await self.sh(Shell.join(["openstack", "server", "add", "port", all[vm.name]!, known[p.name]!]) + " </dev/null")
+                }
+                return "active, ovs는 부팅 후 연결"
+            }
+        }
     }
 
     private actor Holder { var value = ""; func set(_ v: String) { value = v } }

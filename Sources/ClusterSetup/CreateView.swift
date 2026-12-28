@@ -35,8 +35,9 @@ struct CreateView: View {
         // 뒤로 가는 순간에도 바인딩이 살아 있도록 기본값을 둔다.
         let spec = Binding(get: { m.spec ?? SetupSpec(mode: .engine) }, set: { m.spec = $0 })
         let problems = m.inventory.validate(spec.wrappedValue)
+        let cautions = m.inventory.cautions(spec.wrappedValue)
         HStack(spacing: 0) {
-            SpecForm(s: spec, inv: m.inventory, rootPassword: $m.rootPassword)
+            SpecForm(s: spec, inv: m.inventory, rootPassword: $m.rootPassword, switchProject: m.switchProject)
             Divider()
             VStack(alignment: .leading, spacing: 0) {
                 PlanList(plan: Plan(spec.wrappedValue))
@@ -49,6 +50,7 @@ struct CreateView: View {
                             }.font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                         }.frame(maxHeight: 130)
                     }
+                    ForEach(cautions, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").font(.callout) }
                     HStack {
                         Button("뒤로") { m.spec = nil }
                         Spacer()
@@ -65,23 +67,30 @@ struct SpecForm: View {
     @Binding var s: SetupSpec
     let inv: Inventory
     @Binding var rootPassword: String
+    let switchProject: (String) -> Void
 
     var body: some View {
         Form {
+            Section {
+                SearchPicker(label: "프로젝트", selection: Binding(get: { inv.projectID }, set: { if let p = $0 { switchProject(p) } }),
+                             choices: inv.projects.contains { $0.id == inv.projectID } ? inv.projects.map { Choice(id: $0.id, title: $0.name) }
+                                 : [Choice(id: inv.projectID, title: inv.projectName)] + inv.projects.map { Choice(id: $0.id, title: $0.name) })
+            } footer: {
+                Text("VM, 포트, 볼륨을 모두 이 프로젝트에 만듭니다. 처음에는 openrc의 프로젝트가 선택됩니다.").font(.caption).foregroundStyle(.secondary)
+            }
             Section("\(s.mode.title) 기본 정보") {
                 TextField("소유자 이름 (영문)", text: Binding(get: { s.owner }, set: { s.owner = $0.lowercased() }), prompt: Text("예: sjhan"))
-                Picker("이미지", selection: $s.imageID) {
-                    Text("선택하세요").tag(String?.none)
-                    ForEach(inv.images) { Text($0.name).tag(Optional($0.id)) }
-                }
+                SearchPicker(label: "이미지", selection: $s.imageID, choices: inv.images.map {
+                    Choice(id: $0.id, title: $0.name, detail: $0.bytes > 0 ? ByteCountFormatter.string(fromByteCount: Int64($0.bytes), countStyle: .binary) : "",
+                           badge: $0.format)
+                })
                 optional("가용 영역", $s.zone, inv.zones, "자동")
             }
             ForEach($s.groups) { $g in
                 Section(s.groups.count == 1 ? "VM 사양 (3대 공통)" : g.id == "deploy" ? "deploy 사양" : "master 사양 (3대 공통)") {
-                    Picker("인스턴스 유형", selection: $g.flavorID) {
-                        Text("선택하세요").tag(String?.none)
-                        ForEach(inv.flavors) { Text("\($0.name)  (vCPU \($0.vcpus), RAM \($0.ram / 1024)GB)").tag(Optional($0.id)) }
-                    }
+                    SearchPicker(label: "인스턴스 유형", selection: $g.flavorID, choices: inv.flavors.map {
+                        Choice(id: $0.id, title: $0.name, detail: "vCPU \($0.vcpus), RAM \(($0.ram + 512) / 1024)GB")
+                    })
                     size("OS 볼륨", $g.osSize)
                     ForEach(g.dataSizes.indices, id: \.self) { i in
                         HStack {
@@ -101,7 +110,7 @@ struct SpecForm: View {
             }
             ForEach($s.networks) { $n in NetworkSection(n: $n, vip: $s.vipIP, vmNames: s.vmNames.map(\.name), inv: inv) }
             Section {
-                optional("키페어", $s.keypair, inv.keypairs, "사용 안 함")
+                SearchPicker(label: "키페어", selection: $s.keypair, choices: inv.keypairs.map { Choice(id: $0, title: $0) }, none: "사용 안 함")
                 SecureField("root 초기 비밀번호 (선택)", text: $rootPassword)
                 Toggle("Config Drive 사용", isOn: $s.configDrive)
             } header: { Text("VM 로그인") } footer: {
@@ -136,36 +145,45 @@ struct NetworkSection: View {
         Section("\(n.role.title) 포트") {
             if n.role == .ceph { Toggle("ceph 포트 만들기", isOn: $n.enabled) }
             if n.enabled {
-                Picker("네트워크", selection: Binding(get: { n.networkID }, set: { n.networkID = $0; n.subnetID = nil })) {
-                    Text("선택하세요").tag(String?.none)
-                    ForEach(inv.networks) { net in
-                        let c = inv.subnets.filter { $0.networkID == net.id }.map(\.cidr).joined(separator: ", ")
-                        Text(c.isEmpty ? net.name : "\(net.name)  (\(c))").tag(Optional(net.id))
-                    }
-                }
-                if subnets.count > 1 {
-                    Picker("서브넷", selection: $n.subnetID) {
-                        Text("자동").tag(String?.none)
-                        ForEach(subnets) { Text("\($0.name)  (\($0.cidr))").tag(Optional($0.id)) }
-                    }
+                SearchPicker(label: "네트워크", selection: Binding(get: { n.networkID }, set: { if n.networkID != $0 { n.networkID = $0; n.subnetID = nil } }),
+                             choices: inv.networks.map { net in
+                                 Choice(id: net.id, title: net.name, detail: inv.subnets.filter { $0.networkID == net.id }.map(\.cidr).joined(separator: ", "))
+                             })
+                if n.role.hasIP {
+                    SearchPicker(label: "서브넷", selection: $n.subnetID, choices: subnets.map { Choice(id: $0.id, title: $0.name, detail: $0.cidr) }, none: "자동")
+                        .disabled(n.networkID == nil)
+                } else {
+                    LabeledContent("IP", value: "할당 안 함")
                 }
                 Toggle(isOn: $n.portSecurity) {
                     Text("Port security")
                     if n.role == .ovs { Text("Uplink는 안쪽 VM의 트래픽이 막히지 않도록 끄는 것이 기본입니다.") }
-                    else if n.role.isManagement && !n.portSecurity { Text("꺼져 있으면 VIP 허용 주소 설정이 필요 없습니다.") }
+                    else if n.role.isManagement && !n.portSecurity { Text("꺼져 있으면 VIP를 따로 허용하지 않아도 됩니다.") }
                 }
                 if n.portSecurity {
-                    Picker("보안 그룹", selection: $n.securityGroupID) {
-                        Text("기본 (default)").tag(String?.none)
-                        ForEach(inv.securityGroups) { Text("\($0.name)  (\($0.id.prefix(8)))").tag(Optional($0.id)) }
+                    SearchPicker(label: "보안 그룹", selection: $n.securityGroupID,
+                                 choices: inv.securityGroups.map { Choice(id: $0.id, title: $0.name, detail: String($0.id.prefix(8))) }, none: "기본 (default)")
+                    if n.role.isManagement {
+                        Toggle(isOn: $n.allowVIP) {
+                            Text("VIP를 allowed_address_pairs에 등록")
+                            Text(n.role == .portal ? "master 3대의 포트에 등록합니다." : "VM 3대의 ops 포트에 등록합니다.")
+                        }.toggleStyle(.checkbox)
                     }
                 }
-                DisclosureGroup("고정 IP 지정 (비우면 자동)") {
-                    if n.role.isManagement { TextField("VIP", text: $vip, prompt: Text("자동")) }
-                    ForEach(vmNames.indices, id: \.self) { i in TextField(vmNames[i], text: $n.ips[i], prompt: Text("자동")) }
+                if n.role.isManagement {
+                    TextField("VIP 고정 IP", text: $vip, prompt: Text("자동"))
+                    ipFields
+                } else if n.role.hasIP {
+                    DisclosureGroup("고정 IP 지정 (비우면 자동)") { ipFields }
                 }
             }
         }
+    }
+}
+
+private extension NetworkSection {
+    var ipFields: some View {
+        ForEach(vmNames.indices, id: \.self) { i in TextField("\(vmNames[i]) 고정 IP", text: $n.ips[i], prompt: Text("자동")) }
     }
 }
 
@@ -174,7 +192,7 @@ struct PlanList: View {
     var body: some View {
         List {
             Section("VM \(plan.vms.count)개") { ForEach(plan.vms, id: \.name) { Text($0.name) } }
-            Section("포트 \(plan.ports.count)개") { ForEach(plan.ports, id: \.name) { row($0.name, $0.ip) } }
+            Section("포트 \(plan.ports.count)개") { ForEach(plan.ports, id: \.name) { row($0.name, $0.role.hasIP ? $0.ip : "IP 없음") } }
             Section("볼륨 \(plan.volumes.count)개, 총 \(plan.totalGB)GB") { ForEach(plan.volumes, id: \.name) { row($0.name, "\($0.size)GB") } }
         }.font(.callout)
     }
@@ -193,7 +211,7 @@ struct ReviewSheet: View {
         let text = Commands.preview(plan, withPassword: withPassword).joined(separator: "\n\n")
         VStack(alignment: .leading, spacing: 12) {
             Text("리소스 \(plan.resourceCount)개를 만듭니다").font(.title2.bold())
-            Text("\(m.login?.host ?? "")에서 아래 명령을 실행합니다. < > 부분은 앞 단계에서 만든 ID로 채워집니다.").foregroundStyle(.secondary)
+            Text("\(m.login?.host ?? "")의 \(m.inventory.projectName) 프로젝트에서 아래 명령을 실행합니다. < > 부분은 앞 단계에서 만든 ID로 채워집니다.").foregroundStyle(.secondary)
             ScrollView {
                 Text(text).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(10)
             }.background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))

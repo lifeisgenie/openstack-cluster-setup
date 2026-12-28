@@ -11,7 +11,10 @@ struct ClusterSetupApp: App {
         Window("OpenStack Cluster Setup", id: "main") {
             RootView().environmentObject(model)
                 .frame(minWidth: 960, minHeight: 640)
-                .onAppear { delegate.model = model }
+                .onAppear { delegate.model = model; model.checkUpdate(manual: false) }
+        }
+        .commands {
+            CommandGroup(after: .appInfo) { Button("업데이트 확인…") { model.checkUpdate(manual: true) } }
         }
         .defaultSize(width: 1120, height: 780)
     }
@@ -43,13 +46,25 @@ struct RootView: View {
     @EnvironmentObject var m: AppModel
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
+            if let v = m.newVersion {
+                HStack {
+                    Label("새 버전 \(v)이 나왔습니다. (지금 버전 \(AppModel.version))", systemImage: "arrow.down.circle.fill")
+                    Spacer()
+                    Button("다운로드 페이지 열기") { NSWorkspace.shared.open(Updates.page) }
+                    Button { m.newVersion = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless).help("이번에는 닫기").accessibilityLabel("새 버전 알림 닫기")
+                }.padding(.horizontal, 14).padding(.vertical, 8).background(Color.accentColor.opacity(0.15))
+            }
             switch m.phase {
             case .login: LoginView()
             case .openrc: OpenrcView()
             case .main: MainView()
             }
         }
+        .alert("업데이트 확인", isPresented: Binding(get: { m.updateMessage != nil }, set: { if !$0 { m.updateMessage = nil } })) {
+            Button("확인") {}
+        } message: { Text(m.updateMessage ?? "") }
         .disabled(m.busy != nil)
         .overlay {
             if let b = m.busy {
@@ -144,12 +159,12 @@ struct OpenrcView: View {
                 if m.openrcs.isEmpty {
                     Text("openrc 파일을 자동으로 찾지 못했습니다. 경로를 직접 적어 주세요.")
                 } else {
-                    Picker("찾은 파일", selection: $m.cloud.openrc) {
+                    Picker("찾은 파일", selection: Binding(get: { m.cloud.openrc }, set: { m.cloud = CloudEnv(openrc: $0, before: m.cloud.before) })) {
                         ForEach(m.openrcs, id: \.self) { Text($0).tag($0) }
                         if !m.openrcs.contains(m.cloud.openrc) { Text("직접 입력").tag(m.cloud.openrc) }
                     }
                 }
-                TextField("파일 경로", text: $m.cloud.openrc, prompt: Text("예: /root/contrabass-openrc"))
+                TextField("파일 경로", text: Binding(get: { m.cloud.openrc }, set: { if $0 != m.cloud.openrc { m.cloud = CloudEnv(openrc: $0, before: m.cloud.before) } }), prompt: Text("예: /root/contrabass-openrc"))
                 TextField("먼저 실행할 명령 (선택)", text: $m.cloud.before, prompt: Text("예: source /opt/venv/bin/activate"))
             }.formStyle(.grouped).scrollDisabled(true).frame(height: 190)
             HStack {
@@ -177,6 +192,7 @@ struct MainView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(m.login?.host ?? "").font(.callout.bold())
                     Text((m.cloud.openrc as NSString).lastPathComponent).font(.caption).foregroundStyle(.secondary)
+                    Text("프로젝트: \(m.inventory.projectName)").font(.caption).foregroundStyle(.secondary)
                     Button("연결 끊기") { m.disconnect() }.disabled(m.build?.running == true).padding(.top, 6)
                 }.frame(maxWidth: .infinity, alignment: .leading).padding()
             }

@@ -10,12 +10,12 @@ OpenStack 위에 Engine / Portal 테스트 클러스터용 VM, 포트, 볼륨을
 | | Engine | Portal |
 |---|---|---|
 | VM | `sjhan-engine-vm1~3` | `sjhan-deploy`, `sjhan-master1~3` |
-| VIP 포트 | `sjhan-engine-vip-port` | `sjhan-portal-vip-port` |
-| 포트 | `sjhan-engine-ops-port1~3`, `-ovs-port1~3`, `-ceph-port1~3`(선택) | `sjhan-deploy-port`, `sjhan-master1~3-port` |
-| OS 볼륨 | `sjhan-engine-os-vol1~3` | `sjhan-deploy-os-vol`, `sjhan-master1~3-os-vol` |
-| 데이터 볼륨 | `sjhan-engine-data-vol1~3` | 선택: `sjhan-deploy-data-vol` 등 |
+| VIP 포트 | `sjhan-vip-port` | `sjhan-portal-vip-port` |
+| 포트 | `sjhan-ops-port1~3`, `-ovs-port1~3`, `-ceph-port1~3`(선택) | `sjhan-deploy-port`, `sjhan-master1~3-port` |
+| OS 볼륨 | `sjhan-os-vol1~3` | `sjhan-deploy-os-vol`, `sjhan-master1~3-os-vol` |
+| 데이터 볼륨 | `sjhan-data-vol1~3` | 선택: `sjhan-deploy-data-vol` 등 |
 
-VM당 데이터 볼륨이 2개 이상이면 `sjhan-engine-data-vol1-1`, `sjhan-engine-data-vol1-2`처럼 번호가 붙습니다.
+VM당 데이터 볼륨이 2개 이상이면 `sjhan-data-vol1-1`, `sjhan-data-vol1-2`처럼 번호가 붙습니다.
 
 ## 기능
 

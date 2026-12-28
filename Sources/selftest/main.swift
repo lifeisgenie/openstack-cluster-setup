@@ -28,10 +28,10 @@ func portal() -> SetupSpec {
 let e = Plan(engine())
 check(e.resourceCount == 19, "engine 리소스 19개", "\(e.resourceCount)")
 check(e.vms.map(\.name) == ["sjhan-engine-vm1", "sjhan-engine-vm2", "sjhan-engine-vm3"], "engine VM 이름")
-check(e.ports.map(\.name).prefix(4) == ["sjhan-engine-vip-port", "sjhan-engine-ops-port1", "sjhan-engine-ovs-port1", "sjhan-engine-ceph-port1"], "engine 포트 이름")
-check(e.vms[0].dataVolumes.map(\.name) == ["sjhan-engine-data-vol1"], "데이터 볼륨 1개 이름")
+check(e.ports.map(\.name).prefix(4) == ["sjhan-vip-port", "sjhan-ops-port1", "sjhan-ovs-port1", "sjhan-ceph-port1"], "engine 포트 이름")
+check(e.vms[0].dataVolumes.map(\.name) == ["sjhan-data-vol1"], "데이터 볼륨 1개 이름")
 var two = engine(); two.groups[0].dataSizes = [100, 200]
-check(Plan(two).vms[1].dataVolumes.map(\.name) == ["sjhan-engine-data-vol2-1", "sjhan-engine-data-vol2-2"], "데이터 볼륨 2개 이름")
+check(Plan(two).vms[1].dataVolumes.map(\.name) == ["sjhan-data-vol2-1", "sjhan-data-vol2-2"], "데이터 볼륨 2개 이름")
 let p = Plan(portal())
 check(p.vms.map(\.name) == ["sjhan-deploy", "sjhan-master1", "sjhan-master2", "sjhan-master3"], "portal VM 이름")
 check(p.ports.map(\.name) == ["sjhan-portal-vip-port", "sjhan-deploy-port", "sjhan-master1-port", "sjhan-master2-port", "sjhan-master3-port"], "portal 포트 이름")
@@ -92,8 +92,8 @@ func integration(_ port: Int) async throws {
     func names(_ rows: [[String: Any]], _ ids: Any?) -> [String] {
         (ids as! [String]).map { id in rows.first { $0["id"] as? String == id }!["name"] as! String }
     }
-    check(names(ports, vm1["nics"]) == ["sjhan-engine-ops-port1", "sjhan-engine-ovs-port1", "sjhan-engine-ceph-port1"], "NIC 순서")
-    check(names(vols, vm1["vols"]) == ["sjhan-engine-os-vol1", "sjhan-engine-data-vol1-1", "sjhan-engine-data-vol1-2"], "디스크 순서")
+    check(names(ports, vm1["nics"]) == ["sjhan-ops-port1", "sjhan-ovs-port1", "sjhan-ceph-port1"], "NIC 순서")
+    check(names(vols, vm1["vols"]) == ["sjhan-os-vol1", "sjhan-data-vol1-1", "sjhan-data-vol1-2"], "디스크 순서")
     let ud = vm1["ud"] as? String ?? ""
     check(ud.hasPrefix("#cloud-config\n") && ud.contains("    root:$6$") && !ud.contains("p'w"), "cloud-init 비밀번호 해시", ud)
     let left = try await ssh.run("ls /tmp/tmp.* 2>/dev/null | wc -l").out.trimmingCharacters(in: .whitespacesAndNewlines)

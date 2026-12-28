@@ -142,17 +142,17 @@ public struct Plan: Sendable {
         keypair = s.keypair
         zone = s.zone
         configDrive = s.configDrive
-        vip = PortPlan(name: "\(s.envName)-vip-port", role: mgmt?.role ?? .ops,
+        vip = PortPlan(name: "\(s.mode == .engine ? s.owner : s.envName)-vip-port", role: mgmt?.role ?? .ops,
                        networkID: mgmt?.networkID ?? "", subnetID: mgmt?.subnetID, ip: s.vipIP,
                        portSecurity: mgmt?.portSecurity ?? true, securityGroupID: mgmt?.securityGroupID)
         vms = s.vmNames.enumerated().map { i, vm in
             let g = s.groups.first { $0.id == vm.group }!
             let n = i + 1
             func portName(_ r: Role) -> String {
-                s.mode == .engine ? "\(s.envName)-\(r.rawValue)-port\(n)" : "\(vm.name)-port"
+                s.mode == .engine ? "\(s.owner)-\(r.rawValue)-port\(n)" : "\(vm.name)-port"
             }
             func dataName(_ k: Int) -> String {
-                let base = s.mode == .engine ? "\(s.envName)-data-vol\(n)" : "\(vm.name)-data-vol"
+                let base = s.mode == .engine ? "\(s.owner)-data-vol\(n)" : "\(vm.name)-data-vol"
                 return g.dataSizes.count == 1 ? base : "\(base)-\(k + 1)"
             }
             return VMPlan(
@@ -162,7 +162,7 @@ public struct Plan: Sendable {
                              subnetID: $0.subnetID, ip: $0.ips.indices.contains(i) ? $0.ips[i] : "",
                              portSecurity: $0.portSecurity, securityGroupID: $0.securityGroupID, vmName: vm.name)
                 },
-                osVolume: VolumePlan(name: s.mode == .engine ? "\(s.envName)-os-vol\(n)" : "\(vm.name)-os-vol",
+                osVolume: VolumePlan(name: s.mode == .engine ? "\(s.owner)-os-vol\(n)" : "\(vm.name)-os-vol",
                                      size: g.osSize, imageID: s.imageID ?? "", type: s.osVolumeType),
                 dataVolumes: g.dataSizes.enumerated().map {
                     VolumePlan(name: dataName($0.offset), size: $0.element, imageID: nil, type: s.dataVolumeType)

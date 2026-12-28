@@ -2,6 +2,8 @@ import ClusterCore
 import Security
 import SwiftUI
 
+/// 앱 버전이 바뀌면(임시 서명) macOS가 접근을 허용할지 묻고, 답할 때까지 호출이 멈춘다.
+/// 메인 스레드에서 부르면 창까지 멈추므로 반드시 백그라운드에서 부른다.
 enum Keychain {
     private static func query(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "OpenStackClusterSetup", kSecAttrAccount as String: account]
@@ -115,7 +117,10 @@ final class AppModel: ObservableObject {
             servers.removeAll { $0.id == login.id }
             servers.insert(SavedServer(login: login, cloud: old?.cloud), at: 0)
             Store.save("servers", servers)
-            if remember { Keychain.save(login.id, password) } else { Keychain.delete(login.id) }
+            Task.detached {
+                if !remember { Keychain.delete(login.id) }
+                else if Keychain.load(login.id) != password { Keychain.save(login.id, password) }
+            }
             openrcs = (try? await OpenStack.findOpenrc(s)) ?? []
             cloud = old?.cloud ?? CloudEnv(openrc: openrcs.first ?? "")
             phase = .openrc
@@ -125,7 +130,7 @@ final class AppModel: ObservableObject {
     func forget(_ s: SavedServer) {
         servers.removeAll { $0.id == s.id }
         Store.save("servers", servers)
-        Keychain.delete(s.id)
+        Task.detached { Keychain.delete(s.id) }
     }
 
     func useCloud() {

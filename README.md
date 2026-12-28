@@ -42,6 +42,7 @@ xattr -dr com.apple.quarantine "/Applications/OpenStack Cluster Setup.app"
 ```
 
 새 버전이 나오면 앱 위쪽에 알림이 뜹니다. 새 DMG를 받아 같은 방법으로 교체하세요. 서버 목록과 설정은 유지됩니다.
+교체한 뒤 처음 켜면 macOS가 저장된 비밀번호 접근을 허용할지 물을 수 있습니다. **항상 허용**을 누르면 됩니다.
 알림을 위해 하루 한 번 GitHub의 공개 Releases 정보를 읽으며, 서버나 사용자 정보는 보내지 않습니다.
 
 ## 저장되는 정보
@@ -55,5 +56,5 @@ xattr -dr com.apple.quarantine "/Applications/OpenStack Cluster Setup.app"
 ```bash
 swift build               # Xcode 없이 Command Line Tools만으로 빌드
 scripts/test.sh           # Docker로 가짜 서버를 띄워 전체 테스트
-scripts/package.sh 0.3.0  # dist/에 DMG 생성
+scripts/package.sh 0.3.1  # dist/에 DMG 생성
 ```

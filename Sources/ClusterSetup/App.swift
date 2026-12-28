@@ -96,6 +96,7 @@ struct LoginView: View {
     @State private var user = "root"
     @State private var password = ""
     @State private var remember = true
+    @State private var loading: String?   // 키체인에서 비밀번호를 읽고 있는 서버
 
     private func go() { m.connect(Login(host: host.trimmingCharacters(in: .whitespaces), port: Int(port) ?? 0, user: user), password: password, remember: remember) }
 
@@ -128,7 +129,7 @@ struct LoginView: View {
                     TextField("서버 IP", text: $host, prompt: Text("예: 192.0.2.10"))
                     TextField("SSH 포트", text: $port)
                     TextField("계정", text: $user)
-                    SecureField("비밀번호", text: $password).onSubmit(go)
+                    SecureField("비밀번호", text: $password, prompt: loading == nil ? nil : Text("키체인 접근을 기다리는 중…")).onSubmit(go)
                     Toggle("비밀번호를 이 Mac의 키체인에 저장", isOn: $remember)
                 }.formStyle(.grouped).scrollDisabled(true).frame(height: 260)
                 HStack {
@@ -144,7 +145,14 @@ struct LoginView: View {
 
     private func fill(_ s: SavedServer) {
         host = s.login.host; port = String(s.login.port); user = s.login.user
-        password = Keychain.load(s.id) ?? ""
+        password = ""
+        loading = s.id
+        Task {
+            let saved = await Task.detached { Keychain.load(s.id) }.value
+            guard loading == s.id else { return }   // 그사이 다른 서버를 골랐다
+            loading = nil
+            if password.isEmpty, let saved { password = saved }
+        }
     }
 }
 

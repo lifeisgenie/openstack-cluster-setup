@@ -1,0 +1,199 @@
+import AppKit
+import ClusterCore
+import SwiftUI
+
+@main
+struct ClusterSetupApp: App {
+    @NSApplicationDelegateAdaptor(Delegate.self) private var delegate
+    @StateObject private var model = AppModel()
+
+    var body: some Scene {
+        Window("OpenStack Cluster Setup", id: "main") {
+            RootView().environmentObject(model)
+                .frame(minWidth: 960, minHeight: 640)
+                .onAppear { delegate.model = model }
+        }
+        .defaultSize(width: 1120, height: 780)
+    }
+}
+
+final class Delegate: NSObject, NSApplicationDelegate {
+    weak var model: AppModel?
+
+    func applicationDidFinishLaunching(_: Notification) {
+        signal(SIGPIPE, SIG_IGN)
+        #if DEBUG
+        Snapshots.runIfRequested()
+        #endif
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { true }
+    func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
+        guard model?.build?.running == true else { return .terminateNow }
+        let a = NSAlert()
+        a.messageText = "아직 만드는 중입니다."
+        a.informativeText = "지금 종료하면 일부만 만들어진 채로 남습니다. 남은 것은 나중에 환경 목록에서 지울 수 있습니다."
+        a.addButton(withTitle: "계속 만들기")
+        a.addButton(withTitle: "종료")
+        return a.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
+    }
+    func applicationWillTerminate(_: Notification) { MainActor.assumeIsolated { model?.ssh?.close() } }
+}
+
+struct RootView: View {
+    @EnvironmentObject var m: AppModel
+
+    var body: some View {
+        Group {
+            switch m.phase {
+            case .login: LoginView()
+            case .openrc: OpenrcView()
+            case .main: MainView()
+            }
+        }
+        .disabled(m.busy != nil)
+        .overlay {
+            if let b = m.busy {
+                ZStack {
+                    Color.black.opacity(0.12)
+                    HStack(spacing: 12) { ProgressView().controlSize(.small); Text(b) }
+                        .padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                }.ignoresSafeArea()
+            }
+        }
+        .alert("문제가 있습니다", isPresented: Binding(get: { m.error != nil }, set: { if !$0 { m.error = nil } }), presenting: m.error) { e in
+            if let h = e.changedHostKey {
+                Button("저장된 키 지우기", role: .destructive) {
+                    Task {
+                        // 로그인 전이면 입력한 SSH 포트, VM 전송이면 22번의 키
+                        for p in Set(m.servers.filter { $0.login.host == h }.map(\.login.port) + [22]) { await SSHSession.forgetHostKey(h, port: p) }
+                    }
+                }
+                Button("취소", role: .cancel) {}
+            } else { Button("확인") {} }
+        } message: { Text($0.message) }
+    }
+}
+
+struct LoginView: View {
+    @EnvironmentObject var m: AppModel
+    @State private var host = ""
+    @State private var port = "22"
+    @State private var user = "root"
+    @State private var password = ""
+    @State private var remember = true
+
+    private func go() { m.connect(Login(host: host.trimmingCharacters(in: .whitespaces), port: Int(port) ?? 0, user: user), password: password, remember: remember) }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading) {
+                Text("저장된 서버").font(.headline).padding([.top, .horizontal])
+                if m.servers.isEmpty {
+                    Text("로그인하면 여기에 저장됩니다.").font(.callout).foregroundStyle(.secondary).padding(.horizontal)
+                    Spacer()
+                } else {
+                    List(m.servers) { s in
+                        Button { fill(s) } label: {
+                            VStack(alignment: .leading) {
+                                Text(s.login.host)
+                                Text("\(s.login.user), 포트 \(String(s.login.port))").font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu { Button("목록에서 지우기", role: .destructive) { m.forget(s) } }
+                    }.scrollContentBackground(.hidden)
+                }
+            }
+            .frame(width: 240).background(.quaternary.opacity(0.4))
+            Divider()
+            VStack(alignment: .leading, spacing: 4) {
+                Text("물리 서버 로그인").font(.title2.bold())
+                Text("Contrabass Engine이 설치된 서버에 SSH로 접속합니다.").foregroundStyle(.secondary)
+                Form {
+                    TextField("서버 IP", text: $host, prompt: Text("예: 192.0.2.10"))
+                    TextField("SSH 포트", text: $port)
+                    TextField("계정", text: $user)
+                    SecureField("비밀번호", text: $password).onSubmit(go)
+                    Toggle("비밀번호를 이 Mac의 키체인에 저장", isOn: $remember)
+                }.formStyle(.grouped).scrollDisabled(true).frame(height: 260)
+                HStack {
+                    Spacer()
+                    Button("로그인", action: go).keyboardShortcut(.defaultAction).controlSize(.large)
+                        .disabled(host.isEmpty || user.isEmpty || password.isEmpty)
+                }
+            }
+            .frame(width: 460).frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onAppear { if host.isEmpty, let s = m.servers.first { fill(s) } }
+    }
+
+    private func fill(_ s: SavedServer) {
+        host = s.login.host; port = String(s.login.port); user = s.login.user
+        password = Keychain.load(s.id) ?? ""
+    }
+}
+
+struct OpenrcView: View {
+    @EnvironmentObject var m: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("OpenStack 환경 선택").font(.title2.bold())
+            Text("\(m.login?.host ?? "")에서 source 할 openrc 파일을 고르세요.").foregroundStyle(.secondary)
+            Form {
+                if m.openrcs.isEmpty {
+                    Text("openrc 파일을 자동으로 찾지 못했습니다. 경로를 직접 적어 주세요.")
+                } else {
+                    Picker("찾은 파일", selection: $m.cloud.openrc) {
+                        ForEach(m.openrcs, id: \.self) { Text($0).tag($0) }
+                        if !m.openrcs.contains(m.cloud.openrc) { Text("직접 입력").tag(m.cloud.openrc) }
+                    }
+                }
+                TextField("파일 경로", text: $m.cloud.openrc, prompt: Text("예: /root/contrabass-openrc"))
+                TextField("먼저 실행할 명령 (선택)", text: $m.cloud.before, prompt: Text("예: source /opt/venv/bin/activate"))
+            }.formStyle(.grouped).scrollDisabled(true).frame(height: 190)
+            HStack {
+                Button("다른 서버로 로그인") { m.disconnect() }
+                Spacer()
+                Button("계속") { m.useCloud() }.keyboardShortcut(.defaultAction).controlSize(.large).disabled(m.cloud.openrc.isEmpty)
+            }
+        }
+        .frame(width: 600).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct MainView: View {
+    @EnvironmentObject var m: AppModel
+
+    var body: some View {
+        NavigationSplitView {
+            List(selection: Binding(get: { m.page }, set: { if let p = $0 { m.page = p } })) {
+                Label("새로 만들기", systemImage: "plus.square").tag(AppModel.Page.create)
+                Label("환경 목록", systemImage: "square.stack.3d.up").tag(AppModel.Page.environments)
+                Label("파일 보내기", systemImage: "arrow.up.doc").tag(AppModel.Page.transfer)
+            }
+            .navigationSplitViewColumnWidth(min: 190, ideal: 200, max: 260)
+            .safeAreaInset(edge: .bottom) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(m.login?.host ?? "").font(.callout.bold())
+                    Text((m.cloud.openrc as NSString).lastPathComponent).font(.caption).foregroundStyle(.secondary)
+                    Button("연결 끊기") { m.disconnect() }.disabled(m.build?.running == true).padding(.top, 6)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding()
+            }
+        } detail: {
+            VStack(spacing: 0) {
+                if !m.inventory.warnings.isEmpty {
+                    Label(m.inventory.warnings.joined(separator: "\n"), systemImage: "exclamationmark.triangle")
+                        .font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(10).background(.yellow.opacity(0.2))
+                }
+                switch m.page {
+                case .create:
+                    if m.build != nil { BuildView() } else if m.spec != nil { CreateView() } else { ModeView() }
+                case .environments: EnvironmentsView()
+                case .transfer: TransferView()
+                }
+            }
+            .toolbar { Button { m.refresh() } label: { Label("새로 고침", systemImage: "arrow.clockwise") }.disabled(m.build?.running == true) }
+        }
+    }
+}

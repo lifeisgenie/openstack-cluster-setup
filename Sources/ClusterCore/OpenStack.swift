@@ -1,0 +1,225 @@
+import Foundation
+
+public struct CloudEnv: Codable, Equatable, Sendable {
+    public var openrc: String
+    /// openrc 전에 실행할 명령. 예: source /opt/venv/bin/activate
+    public var before: String
+    public init(openrc: String, before: String = "") { self.openrc = openrc; self.before = before }
+}
+
+public struct StepState: Identifiable, Sendable {
+    public enum Status: Sendable { case waiting, running, done, failed(String) }
+    public var id: String   // 리소스 이름
+    public var kind: String
+    public var status: Status = .waiting
+    public var note = ""
+}
+
+/// 물리 서버에서 openrc를 적용한 뒤 openstack CLI를 실행한다.
+public final class OpenStack: Sendable {
+    public let ssh: SSHSession
+    public let env: CloudEnv
+    public init(ssh: SSHSession, env: CloudEnv) { self.ssh = ssh; self.env = env }
+
+    public static func findOpenrc(_ ssh: SSHSession) async throws -> [String] {
+        let r = try await ssh.run("find \"$HOME\" /root /etc/kolla /etc/contrabass /opt /home -maxdepth 3 -type f -name '*openrc*' 2>/dev/null | sort -u | head -n 50; true", timeout: 40)
+        return r.out.split(separator: "\n").map(String.init)
+            .sorted { ($0.contains("contrabass") ? 0 : 1, $0) < ($1.contains("contrabass") ? 0 : 1, $1) }
+    }
+
+    private var prelude: String {
+        let path = env.openrc.hasPrefix("~/") ? "\"$HOME\"/" + Shell.quote(String(env.openrc.dropFirst(2))) : Shell.quote(env.openrc)
+        return """
+        export PYTHONWARNINGS=ignore
+        \(env.before)
+        [ -r \(path) ] || { echo "openrc 파일을 읽을 수 없습니다: "\(path) >&2; exit 90; }
+        source \(path) </dev/null >/dev/null || { echo "openrc 적용에 실패했습니다." >&2; exit 90; }
+        command -v openstack >/dev/null || { echo "openstack 명령을 찾을 수 없습니다. '먼저 실행할 명령'에 가상환경 활성화 명령을 넣어 보세요." >&2; exit 91; }
+
+        """
+    }
+
+    @discardableResult
+    func sh(_ script: String, timeout: TimeInterval = 180) async throws -> String {
+        let r = try await ssh.run(prelude + script, timeout: timeout)
+        guard r.code == 0 else {
+            let m = r.err.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw AppError(m.isEmpty ? "명령이 실패했습니다 (코드 \(r.code))." : String(m.suffix(800)))
+        }
+        return r.out
+    }
+
+    public func inventory() async throws -> Inventory {
+        // 인증 자체가 안 되면 항목마다 실패하기 전에 원인을 바로 보여준다.
+        try await sh("openstack token issue -f value -c expires </dev/null >/dev/null", timeout: 60)
+        return try Inventory.parse(try await sh(Inventory.script(Inventory.queries)))
+    }
+
+    func resources() async throws -> [Resource] {
+        let q = Inventory.resourceQueries
+        return Inventory.resources(try Inventory.sections(try await sh(Inventory.script(q)), q).rows)
+    }
+
+    private func create(_ args: [String], before: String = "") async throws -> (id: String, json: [String: Any]) {
+        let out = try await sh(before + Shell.join(args) + " </dev/null", timeout: 300)
+        guard let j = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any],
+              case let id = Inventory.str(j["id"]), !id.isEmpty
+        else { throw AppError("응답에서 ID를 찾지 못했습니다: \(out.suffix(200))") }
+        return (id, j)
+    }
+
+    // MARK: 생성
+
+    public static func steps(_ plan: Plan) -> [StepState] {
+        plan.ports.map { StepState(id: $0.name, kind: "포트") } + plan.volumes.map { StepState(id: $0.name, kind: "볼륨") }
+            + plan.vms.map { StepState(id: $0.name, kind: "VM") }
+    }
+
+    private actor IDs {
+        var map: [String: String] = [:]
+        func set(_ n: String, _ id: String) { map[n] = id }
+    }
+
+    /// 최대 4개씩 동시에 실행한다. 하나라도 실패하면 새 작업은 시작하지 않고, 진행 중이던 것까지만 마친다.
+    private func each<T: Sendable>(_ items: [T], _ body: @escaping @Sendable (T) async throws -> Void) async throws {
+        try await withThrowingTaskGroup(of: Void.self) { g in
+            var it = items.makeIterator()
+            for _ in 0..<4 { if let x = it.next() { g.addTask { try await body(x) } } }
+            while try await g.next() != nil {
+                try Task.checkCancellation()
+                if let x = it.next() { g.addTask { try await body(x) } }
+            }
+        }
+    }
+
+    public func build(_ plan: Plan, rootPassword: String?, update: @escaping @Sendable (String, StepState.Status, String) -> Void) async throws {
+        let ids = IDs()
+        @Sendable func step(_ name: String, _ body: () async throws -> String) async throws {
+            try Task.checkCancellation()
+            update(name, .running, "")
+            do { update(name, .done, try await body()) }
+            catch { update(name, .failed(error.localizedDescription), ""); throw error }
+        }
+        @Sendable func makePort(_ p: PortPlan, _ vip: String?) async throws -> String {
+            let r = try await create(Commands.port(p, plan: plan, vipIP: vip))
+            await ids.set(p.name, r.id)
+            return Inventory.findIPs(r.json["fixed_ips"]).first ?? ""
+        }
+
+        // 1. VIP를 먼저 만들어야 나머지 포트에 허용 주소로 넣을 수 있다.
+        let vip = Holder()
+        try await step(plan.vip.name) { let ip = try await makePort(plan.vip, nil); await vip.set(ip); return ip }
+        let vipIP = await vip.value
+        guard !vipIP.isEmpty else { throw AppError("VIP 포트에 IP가 할당되지 않았습니다. 네트워크에 서브넷이 있는지 확인하세요.") }
+
+        // 2. 포트와 볼륨
+        enum Job: Sendable { case port(PortPlan), volume(VolumePlan) }
+        try await each(plan.volumes.map(Job.volume) + plan.vms.flatMap(\.ports).map(Job.port)) { job in
+            switch job {
+            case .port(let p): try await step(p.name) { try await makePort(p, vipIP) }
+            case .volume(let v):
+                try Task.checkCancellation()
+                update(v.name, .running, "")
+                do { await ids.set(v.name, try await self.create(Commands.volume(v, plan: plan)).id) }
+                catch { update(v.name, .failed(error.localizedDescription), ""); throw error }
+            }
+        }
+        let known = await ids.map
+        let volumes = Dictionary(uniqueKeysWithValues: plan.volumes.map { (known[$0.name]!, $0.name) })
+        try await wait("volume list", volumes, ok: "available", minutes: 60) { name, st in
+            update(name, st == "available" ? .done : .running, st)
+        } failed: { update($0, .failed("상태: \($1)"), "") }
+
+        // 3. VM
+        try await each(plan.vms) { vm in
+            try Task.checkCancellation()
+            update(vm.name, .running, "")
+            do {
+                var before = "", file: String?
+                if let pw = rootPassword {
+                    (before, file) = (Self.userDataScript(password: pw), "@UD@")
+                }
+                let args = Commands.server(vm, plan: plan, userData: file) { known[$0]! }
+                let line = Shell.join(args).replacingOccurrences(of: "@UD@", with: "\"$ud\"")
+                let out = try await self.sh(before + line + " </dev/null", timeout: 300)
+                guard let j = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any],
+                      case let id = Inventory.str(j["id"]), !id.isEmpty else { throw AppError("VM ID를 찾지 못했습니다.") }
+                await ids.set(vm.name, id)
+            } catch { update(vm.name, .failed(error.localizedDescription), ""); throw error }
+        }
+        let all = await ids.map
+        let servers = Dictionary(uniqueKeysWithValues: plan.vms.map { (all[$0.name]!, $0.name) })
+        try await wait("server list", servers, ok: "active", minutes: 15) { name, st in
+            update(name, st == "active" ? .done : .running, st)
+        } failed: { update($0, .failed("상태: \($1)"), "") }
+    }
+
+    private actor Holder { var value = ""; func set(_ v: String) { value = v } }
+
+    private func wait(_ list: String, _ want: [String: String], ok: String, minutes: Double,
+                      progress: (String, String) -> Void, failed: (String, String) -> Void) async throws {
+        let end = Date().addingTimeInterval(minutes * 60)
+        while true {
+            let out = try await sh("openstack \(list) -f json </dev/null")
+            let rows = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [[String: Any]] ?? []
+            var ready = 0
+            for r in rows {
+                guard let name = want[Inventory.str(r["ID"])] else { continue }
+                let st = Inventory.str(r["Status"]).lowercased()
+                if st.hasPrefix("error") { failed(name, st); throw AppError("\(name)이(가) \(st) 상태가 됐습니다.") }
+                if st == ok { ready += 1 }
+                progress(name, st)
+            }
+            if ready == want.count { return }
+            if Date() > end { throw AppError("\(Int(minutes))분을 기다렸지만 \(ok) 상태가 되지 않았습니다.") }
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+        }
+    }
+
+    /// root 비밀번호를 해시로 바꿔 cloud-init 파일을 만든다. 평문은 서버 디스크나 VM 메타데이터에 남지 않는다.
+    static func userDataScript(password: String) -> String {
+        let b64 = Data(password.utf8).base64EncodedString()
+        return """
+        umask 077
+        hash=$(printf '%s' '\(b64)' | base64 -d | openssl passwd -6 -stdin) && [ -n "$hash" ] || { echo "openssl로 비밀번호 해시를 만들지 못했습니다." >&2; exit 92; }
+        ud=$(mktemp); trap 'rm -f "$ud"' EXIT
+        cat >"$ud" <<EOF
+        #cloud-config
+        ssh_pwauth: true
+        disable_root: false
+        chpasswd:
+          expire: false
+          list: |
+            root:$hash
+        runcmd:
+          - "sed -i -E 's/^#?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config"
+          - "systemctl restart sshd || systemctl restart ssh"
+        EOF
+
+        """
+    }
+
+    // MARK: 삭제
+
+    /// 이 앱이 남긴 태그가 있는 것만 지운다. 이름만 같은 리소스는 대상이 아니다.
+    public func delete(_ targets: [Resource]) async throws {
+        let mine = targets.filter { $0.env != nil }
+        func ids(_ k: Resource.Kind) -> [String] { mine.filter { $0.kind == k }.map(\.id) }
+        let servers = ids(.server), ports = ids(.port), volumes = ids(.volume)
+        var s = "fail=0\n"
+        if !servers.isEmpty { s += "\(Shell.join(["openstack", "server", "delete", "--wait"] + servers)) </dev/null || fail=1\n" }
+        if !ports.isEmpty { s += "\(Shell.join(["openstack", "port", "delete"] + ports)) </dev/null || fail=1\n" }
+        // VM에서 분리되는 데 시간이 걸릴 수 있어 몇 번 다시 시도한다.
+        for v in volumes {
+            let del = Shell.join(["openstack", "volume", "delete", v])
+            s += "for n in 1 2 3 4 5 6; do msg=$(\(del) 2>&1 </dev/null) && break; [ $n = 6 ] && { echo \"$msg\" >&2; fail=1; }; sleep 5; done\n"
+        }
+        try await sh(s + "exit $fail", timeout: 1200)
+    }
+
+    public func deleteRun(_ runID: String) async throws -> Int {
+        let r = try await resources().filter { $0.run == runID }
+        if !r.isEmpty { try await delete(r) }
+        return r.count
+    }
+}

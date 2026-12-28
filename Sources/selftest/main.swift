@@ -1,0 +1,155 @@
+import Foundation
+import ClusterCore
+
+// 사용법: selftest                → 로직 테스트
+//        OCS_TEST_PORT=2222 OCS_TEST_PART=build|portal|transfer selftest → Tests/fake 컨테이너로 통합 테스트
+// 세 부분은 서로 독립이라 컨테이너를 하나씩 주고 동시에 돌린다 (scripts/test.sh).
+let part = ProcessInfo.processInfo.environment["OCS_TEST_PART"] ?? ""
+var failures = 0
+func check(_ ok: Bool, _ name: String, _ extra: String = "") {
+    print(ok ? "ok   \(name)" : "FAIL \(name) \(extra)")
+    if !ok { failures += 1 }
+}
+
+func engine() -> SetupSpec {
+    var s = SetupSpec(mode: .engine)
+    s.owner = "sjhan"; s.imageID = "img1"; s.groups[0].flavorID = "f1"
+    s.networks[0].networkID = "net-ops"; s.networks[1].networkID = "net-ovs"
+    s.networks[2].networkID = "net-ceph"; s.networks[2].enabled = true
+    return s
+}
+func portal() -> SetupSpec {
+    var s = SetupSpec(mode: .portal)
+    s.owner = "sjhan"; s.imageID = "img1"; s.groups[0].flavorID = "f1"; s.groups[1].flavorID = "f2"
+    s.networks[0].networkID = "net-ops"
+    return s
+}
+
+let e = Plan(engine())
+check(e.resourceCount == 19, "engine 리소스 19개", "\(e.resourceCount)")
+check(e.vms.map(\.name) == ["sjhan-engine-vm1", "sjhan-engine-vm2", "sjhan-engine-vm3"], "engine VM 이름")
+check(e.ports.map(\.name).prefix(4) == ["sjhan-engine-vip-port", "sjhan-engine-ops-port1", "sjhan-engine-ovs-port1", "sjhan-engine-ceph-port1"], "engine 포트 이름")
+check(e.vms[0].dataVolumes.map(\.name) == ["sjhan-engine-data-vol1"], "데이터 볼륨 1개 이름")
+var two = engine(); two.groups[0].dataSizes = [100, 200]
+check(Plan(two).vms[1].dataVolumes.map(\.name) == ["sjhan-engine-data-vol2-1", "sjhan-engine-data-vol2-2"], "데이터 볼륨 2개 이름")
+let p = Plan(portal())
+check(p.vms.map(\.name) == ["sjhan-deploy", "sjhan-master1", "sjhan-master2", "sjhan-master3"], "portal VM 이름")
+check(p.ports.map(\.name) == ["sjhan-portal-vip-port", "sjhan-deploy-port", "sjhan-master1-port", "sjhan-master2-port", "sjhan-master3-port"], "portal 포트 이름")
+check(p.volumes.map(\.name) == ["sjhan-deploy-os-vol", "sjhan-master1-os-vol", "sjhan-master2-os-vol", "sjhan-master3-os-vol"], "portal 볼륨 이름")
+let cmds = Commands.preview(p, withPassword: false)
+check(!cmds[1].contains("--allowed-address") && cmds[2].contains("--allowed-address"), "VIP 허용은 master에만")
+let ec = Commands.preview(e, withPassword: false)
+check(ec[2].contains("--disable-port-security") && ec[1].contains("--allowed-address"), "ovs는 port security 끔, ops는 VIP 허용")
+check(!SetupSpec.isValidOwner("sj;rm") && !SetupSpec.isValidOwner("한") && !SetupSpec.isValidOwner("a\n") && SetupSpec.isValidOwner("sjhan"), "소유자 이름 검사")
+check(Shell.quote("a'b $x") == "'a'\\''b $x'", "셸 따옴표")
+check(IPv4.contains(cidr: "10.1.0.0/23", ip: "10.1.1.9") && !IPv4.contains(cidr: "10.1.0.0/24", ip: "10.1.1.9"), "CIDR")
+check(IPv4.parse("10.0.0.256") == nil && IPv4.parse("10.0.0") == nil, "잘못된 IP")
+
+func integration(_ port: Int) async throws {
+    let login = Login(host: "127.0.0.1", port: port)
+    await SSHSession.forgetHostKey("127.0.0.1", port: port)
+    if part == "transfer" { do {
+        let s = try SSHSession(login); defer { s.close() }
+        try await s.connect(password: "wrong")
+        check(false, "틀린 비밀번호 거부")
+    } catch { check(error.localizedDescription.contains("비밀번호"), "틀린 비밀번호 거부", error.localizedDescription) } }
+
+    let ssh = try SSHSession(login); defer { ssh.close() }
+    try await ssh.connect(password: "test-only")
+    let rcs = try await OpenStack.findOpenrc(ssh)
+    check(rcs == ["/root/contrabass-openrc"], "openrc 찾기", "\(rcs)")
+    do {
+        _ = try await OpenStack(ssh: ssh, env: CloudEnv(openrc: "/root/none-openrc")).inventory()
+        check(false, "없는 openrc 오류")
+    } catch { check(error.localizedDescription.contains("읽을 수 없습니다"), "없는 openrc 오류", error.localizedDescription) }
+
+    let os = OpenStack(ssh: ssh, env: CloudEnv(openrc: rcs[0]))
+    var inv = try await os.inventory()
+    check(inv.warnings.isEmpty && inv.flavors.count == 2 && inv.images.count == 1 && inv.networks.count == 3, "목록 조회", "\(inv.warnings)")
+
+    if part == "build" {
+    var spec = engine()
+    spec.groups[0].dataSizes = [100, 200]; spec.vipIP = "10.10.0.200"; spec.networks[0].ips[0] = "10.10.0.201"
+    spec.networks[0].subnetID = "sub-net-ops"; spec.networks[0].securityGroupID = "sg1"
+    spec.keypair = "team-key"; spec.zone = "nova"; spec.osVolumeType = "ceph-ssd"; spec.dataVolumeType = "ceph-ssd"; spec.configDrive = true
+    check(inv.validate(spec).isEmpty, "검사 통과", "\(inv.validate(spec))")
+    var bad = spec; bad.vipIP = "10.99.0.1"
+    check(inv.validate(bad).contains { $0.contains("서브넷 범위") }, "서브넷 밖 IP 거부")
+    bad = spec; bad.vipIP = "10.10.0.201"
+    check(inv.validate(bad).contains { $0.contains("중복") }, "중복 IP 거부")
+
+    let plan = Plan(spec)
+    try await os.build(plan, rootPassword: "p'w $x") { n, s, _ in if case .failed(let m) = s { print("  \(n): \(m)") } }
+    inv = try await os.inventory()
+    let env = inv.environments["sjhan-engine"] ?? []
+    check(env.count == plan.resourceCount && plan.resourceCount == 22, "engine 전체 생성(데이터 볼륨 2개씩)", "\(env.count)")
+    check(env.first { $0.vm == "sjhan-engine-vm1" }?.ips == ["10.10.0.201"], "고정 IP와 VM 태그")
+    check(inv.validate(spec).contains { $0.contains("이미 있습니다") }, "같은 이름 다시 만들기 거부")
+    let state = try await ssh.run("cat /tmp/state.json").out
+    let st = try JSONSerialization.jsonObject(with: Data(state.utf8)) as! [String: Any]
+    let servers = st["server"] as! [[String: Any]], ports = st["port"] as! [[String: Any]], vols = st["volume"] as! [[String: Any]]
+    let vm1 = servers.first { $0["name"] as? String == "sjhan-engine-vm1" }!
+    func names(_ rows: [[String: Any]], _ ids: Any?) -> [String] {
+        (ids as! [String]).map { id in rows.first { $0["id"] as? String == id }!["name"] as! String }
+    }
+    check(names(ports, vm1["nics"]) == ["sjhan-engine-ops-port1", "sjhan-engine-ovs-port1", "sjhan-engine-ceph-port1"], "NIC 순서")
+    check(names(vols, vm1["vols"]) == ["sjhan-engine-os-vol1", "sjhan-engine-data-vol1-1", "sjhan-engine-data-vol1-2"], "디스크 순서")
+    let ud = vm1["ud"] as? String ?? ""
+    check(ud.hasPrefix("#cloud-config\n") && ud.contains("    root:$6$") && !ud.contains("p'w"), "cloud-init 비밀번호 해시", ud)
+    let left = try await ssh.run("ls /tmp/tmp.* 2>/dev/null | wc -l").out.trimmingCharacters(in: .whitespacesAndNewlines)
+    check(left == "0", "서버에 임시 파일이 남지 않음", left)
+
+    }
+    if part == "portal" {
+    // 이미 있는 환경 하나 + 실패 → 이번 실행만 정리
+    try await os.build(Plan(engine()), rootPassword: nil) { _, _, _ in }
+    _ = try await ssh.run("echo sjhan-master2-os-vol > /tmp/fail")
+    let bp = Plan(portal())
+    do { try await os.build(bp, rootPassword: nil) { _, _, _ in }; check(false, "portal 중간 실패") }
+    catch { check(error.localizedDescription.contains("fake failure"), "portal 중간 실패", error.localizedDescription) }
+    let n = try await os.deleteRun(bp.runID)
+    inv = try await os.inventory()
+    check(n > 0 && inv.environments["sjhan-portal"] == nil && inv.environments["sjhan-engine"]?.count == 19, "실패한 실행만 정리", "\(n)")
+    _ = try await ssh.run("rm /tmp/fail")
+    try await os.build(Plan(portal()), rootPassword: nil) { _, _, _ in }
+    inv = try await os.inventory()
+    check(inv.environments["sjhan-portal"]?.count == 13, "portal 전체 생성", "\(inv.environments["sjhan-portal"]?.count ?? 0)")
+
+    // 태그 없는 같은 이름은 지우지 않는다
+    _ = try await ssh.run("source /root/contrabass-openrc; openstack port create --network net-ops -f json sjhan-engine-other")
+    inv = try await os.inventory()
+    try await os.delete(inv.resources)
+    inv = try await os.inventory()
+    check(inv.resources.map(\.name) == ["sjhan-engine-other"], "환경 삭제, 남의 리소스는 유지", "\(inv.resources.map(\.name))")
+
+    }
+    guard part == "transfer" else { return }
+    // 파일 전송: 컨테이너 자신을 VM으로 삼아 물리 서버 경유로 보낸다
+    let d = FileManager.default.temporaryDirectory.appendingPathComponent("ocs test \(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: d.appendingPathComponent("roles/한글 폴더"), withIntermediateDirectories: true)
+    try "hi".write(to: d.appendingPathComponent("site.yml"), atomically: true, encoding: .utf8)
+    try "x".write(to: d.appendingPathComponent("roles/한글 폴더/main.yml"), atomically: true, encoding: .utf8)
+    defer { try? FileManager.default.removeItem(at: d) }
+    await SSHSession.forgetHostKey("localhost", port: 22)
+    for via in [true, false] {
+        let t = via ? Login(host: "localhost") : login
+        try await ssh.upload([d.appendingPathComponent("site.yml"), d.appendingPathComponent("roles")], to: t,
+                             password: "test-only", directory: "/root/an sible \(via)", viaServer: via)
+        let r = try await ssh.run("cd '/root/an sible \(via)' && find . -type f | sort")
+        check(r.out.contains("./site.yml") && r.out.contains("main.yml"), via ? "scp (물리 서버 경유)" : "scp (직접)", r.out + r.err)
+    }
+    // 호스트 키 변경 감지
+    let t2 = Login(host: "localhost")
+    _ = try await ssh.run("rm /etc/ssh/ssh_host_*; ssh-keygen -A; kill -HUP $(cat /run/sshd.pid)")
+    try await Task.sleep(nanoseconds: 1_000_000_000)
+    do { try await ssh.upload([d.appendingPathComponent("site.yml")], to: t2, password: "test-only", directory: "/root/x", viaServer: true); check(false, "바뀐 호스트 키 거부") }
+    catch { check((error as? AppError)?.changedHostKey == "localhost", "바뀐 호스트 키 거부", error.localizedDescription) }
+    await SSHSession.forgetHostKey("localhost", port: 22)
+    await SSHSession.forgetHostKey("127.0.0.1", port: port)
+}
+
+if let port = ProcessInfo.processInfo.environment["OCS_TEST_PORT"].flatMap(Int.init) {
+    do { try await integration(port) } catch { check(false, "통합 테스트 중단", error.localizedDescription) }
+}
+print(failures == 0 ? "모두 통과" : "\(failures)개 실패")
+exit(failures == 0 ? 0 : 1)

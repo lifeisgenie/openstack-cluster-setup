@@ -1,0 +1,89 @@
+#!/usr/local/bin/python3
+"""가짜 openstack CLI: 인자는 진짜 python-openstackclient 파서로 검사하고, 결과는 파일에 흉내 낸다."""
+import fcntl, json, os, sys, time, uuid
+from importlib.metadata import entry_points
+from unittest.mock import MagicMock
+
+if not os.environ.get("OS_AUTH_URL"):
+    sys.exit("Missing value auth-url required for auth plugin password")
+argv = sys.argv[1:]
+eps = {}
+for g in ("openstack.common", "openstack.compute.v2", "openstack.network.v2", "openstack.image.v2",
+          "openstack.volume.v3", "openstack.identity.v3"):
+    for e in entry_points(group=g):
+        eps.setdefault(e.name, e)
+for n in range(len(argv), 0, -1):
+    name = "_".join(argv[:n])
+    if name in eps:
+        break
+else:
+    sys.exit(f"unknown command {argv}")
+app = MagicMock()
+app.client_manager.is_network_endpoint_enabled.return_value = True
+a = eps[name].load()(app, MagicMock()).get_parser(name).parse_args(argv[n:])
+
+with open("/tmp/calls.log", "a") as f:
+    f.write(json.dumps(argv) + "\n")
+lock = open("/tmp/lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX)
+P = "/tmp/state.json"
+S = json.load(open(P)) if os.path.exists(P) else {"server": [], "port": [], "volume": [], "ip": 10}
+def save(): json.dump(S, open(P, "w"))
+def out(x): print(json.dumps(x))
+def props(p): return dict(p or {})
+def bad(m): sys.exit(m)
+now = time.time()
+nets = {"net-ops": "10.10.0", "net-ovs": "10.20.0", "net-ceph": "10.30.0"}
+
+if name == "token_issue": pass
+elif name == "flavor_list": out([dict(ID="f1", Name="m1.large", RAM=8192, Disk=0, VCPUs=4), dict(ID="f2", Name="m1.xlarge", RAM=16384, Disk=0, VCPUs=8)])
+elif name == "image_list": out([dict(ID="img1", Name="ubuntu-22.04", Status="active"), dict(ID="img2", Name="old", Status="deactivated")])
+elif name == "network_list": out([dict(ID=k, Name=k.replace("net-", "") + "-net", Subnets=[]) for k in nets])
+elif name == "subnet_list": out([dict(ID="sub-" + k, Name=k + "-subnet", Network=k, Subnet=v + ".0/24") for k, v in nets.items()])
+elif name == "volume_type_list": out([dict(ID="t1", Name="ceph-ssd", **{"Is Public": True})])
+elif name == "availability_zone_list": out([{"Zone Name": "nova", "Zone Status": "available"}])
+elif name == "keypair_list": out([dict(Name="team-key", Fingerprint="aa")])
+elif name == "security_group_list": out([dict(ID="sg1", Name="allow-ssh")])
+elif name == "limits_show": out([dict(Name="maxTotalCores", Value=100), dict(Name="totalCoresUsed", Value=0), dict(Name="maxTotalInstances", Value=-1)])
+elif name == "port_create":
+    if a.network not in nets: bad("no network")
+    ip = None
+    for f in a.fixed_ip or []: ip = f.get("ip-address", ip)
+    if not ip: S["ip"] += 1; ip = f"{nets[a.network]}.{S['ip']}"
+    r = dict(id=str(uuid.uuid4()), name=a.name, ip=ip, net=a.network, tags=a.tags or [], sec=a.disable_port_security is not True,
+             allowed=a.allowed_address_pairs or [])
+    S["port"].append(r); save(); out(dict(id=r["id"], fixed_ips=[dict(subnet_id="x", ip_address=ip)]))
+elif name == "volume_create":
+    if a.name == os.environ.get("FAKE_FAIL") or (os.path.exists("/tmp/fail") and open("/tmp/fail").read().strip() == a.name): bad("VolumeLimitExceeded: fake failure")
+    r = dict(id=str(uuid.uuid4()), name=a.name, size=a.size, image=a.image, props=props(a.properties if hasattr(a, "properties") else a.property), t=now)
+    S["volume"].append(r); save(); out(dict(id=r["id"], status="creating"))
+elif name == "server_create":
+    vols = {v["id"]: v for v in S["volume"]}; ports = {p["id"]: p for p in S["port"]}
+    bdm = a.block_device_mapping or []
+    use = [a.volume] + [m["uuid"] for m in bdm]
+    for v in use:
+        if now - vols[v]["t"] < 4: bad("volume not available")
+        vols[v]["server"] = a.server_name
+    nics = [x["port-id"] for x in a.nics]
+    for p in nics: ports[p]["server"] = a.server_name
+    r = dict(id=str(uuid.uuid4()), name=a.server_name, props=props(getattr(a, "properties", None)), nics=nics, vols=use,
+             ud=open(a.user_data).read() if a.user_data else None, t=now)
+    S["server"].append(r); save(); out(dict(id=r["id"], status="BUILD"))
+elif name == "server_list":
+    out([dict(ID=s["id"], Name=s["name"], Status="ACTIVE" if now - s["t"] > 4 else "BUILD",
+              Networks={p["net"]: [p["ip"]] for p in S["port"] if p["id"] in s["nics"]}, Properties=s["props"]) for s in S["server"]])
+elif name == "port_list":
+    out([{"ID": p["id"], "Name": p["name"], "Status": "ACTIVE", "Tags": p["tags"],
+          "Fixed IP Addresses": [dict(subnet_id="x", ip_address=p["ip"])]} for p in S["port"]])
+elif name == "volume_list":
+    out([dict(ID=v["id"], Name=v["name"], Status="in-use" if v.get("server") else ("available" if now - v["t"] > 4 else "creating"), Properties=v["props"]) for v in S["volume"]])
+elif name == "server_delete":
+    names = [s["name"] for s in S["server"] if s["id"] in a.server]
+    S["server"] = [s for s in S["server"] if s["id"] not in a.server]
+    for v in S["volume"]:
+        if v.get("server") in names: v["server"] = None
+    save()
+elif name == "port_delete": S["port"] = [p for p in S["port"] if p["id"] not in a.port]; save()
+elif name == "volume_delete":
+    if any(v["id"] in a.volumes and v.get("server") for v in S["volume"]): bad("volume in use")
+    S["volume"] = [v for v in S["volume"] if v["id"] not in a.volumes]; save()
+else: bad("not faked: " + name)

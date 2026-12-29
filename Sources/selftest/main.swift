@@ -44,6 +44,10 @@ check(ec[3].contains("--no-fixed-ip") && !ec[2].contains("--no-fixed-ip"), "ovs 
 check(ec[0].contains("--policy soft-anti-affinity") && ec[0].hasSuffix("sjhan-server-group") && ec.filter { $0.contains("--hint") }.count == 3, "engine 3대 분산 배치", ec[0])
 check(p.serverGroup?.name == "sjhan-portal-server-group" && p.vms.map(\.spread) == [false, true, true, true], "portal은 deploy를 빼고 분산")
 check(!Inventory().validate(SetupSpec(mode: .portal)).contains { $0.contains("master") }, "안내 문구에 옛 이름이 없음")
+func nets(_ n: [String], _ f: String) -> [String] { Inventory.usable(n.map { Item(id: $0, name: $0) }, filter: f).map(\.name) }
+check(nets(["public", "net-a", "net-b", "my net"], "net-b / net-a") == ["net-a", "net-b"] && nets(["public", "net-a", "net-b"], "net-a net-b") == ["net-a", "net-b"]
+      && nets(["public", "my net"], "my net, x") == ["my net"], "적어 둔 네트워크만 보임")
+check(nets(["a", "b"], "") == ["a", "b"] && nets(["a", "b"], "c") == ["a", "b"], "적지 않았거나 맞는 것이 없으면 전부 보임")
 var noSpread = engine(); noSpread.spread = .off
 check(Plan(noSpread).serverGroup == nil && !Commands.preview(Plan(noSpread), withPassword: false).contains { $0.contains("group=") || $0.contains("ocs_group") }, "분산 배치 끄기")
 check(engine().networks.map(\.autoIP) == [false, true, true] && portal().networks[0].autoIP, "ops만 IP 직접 입력이 기본")

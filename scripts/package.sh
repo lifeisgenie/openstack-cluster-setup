@@ -2,7 +2,7 @@
 # dist/OpenStack-Cluster-Setup-<버전>.dmg 를 만든다. Apple Silicon과 Intel 모두 지원한다.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="${1:-0.5.0}"
+VERSION="${1:-0.5.1}"
 APP="OpenStack Cluster Setup"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 pids=()
@@ -30,7 +30,7 @@ cat > "$C/Info.plist" <<P
 <key>CFBundleDevelopmentRegion</key><string>ko</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSLocalNetworkUsageDescription</key><string>사내 물리 서버와 VM에 SSH로 접속합니다.</string>
+<key>NSLocalNetworkUsageDescription</key><string>물리 서버와 VM에 SSH로 접속합니다.</string>
 </dict></plist>
 P
 # 개발자 인증서가 있으면 SIGN_ID로 넘긴다. 없으면 임시 서명한다.

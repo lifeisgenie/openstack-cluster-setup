@@ -56,6 +56,10 @@ final class AppModel: ObservableObject {
     @Published var inventory = Inventory()
     @Published var spec: SetupSpec? { didSet { if let spec, let k = specKey(spec.mode) { Store.save(k, spec) } } }
     @Published var rootPassword = ""
+    /// 목록에 보일 네트워크 이름. 비우면 전부 보인다.
+    @Published var networkFilter = UserDefaults.standard.string(forKey: "networkFilter") ?? "" {
+        didSet { UserDefaults.standard.set(networkFilter, forKey: "networkFilter") }
+    }
     @Published var build: Build?
 
     private(set) var ssh: SSHSession?

@@ -37,7 +37,7 @@ struct CreateView: View {
         let problems = m.inventory.validate(spec.wrappedValue)
         let cautions = m.inventory.cautions(spec.wrappedValue)
         HStack(spacing: 0) {
-            SpecForm(s: spec, inv: m.inventory, rootPassword: $m.rootPassword, switchProject: m.switchProject)
+            SpecForm(s: spec, inv: m.inventory, rootPassword: $m.rootPassword, networkFilter: $m.networkFilter, switchProject: m.switchProject)
             Divider()
             VStack(alignment: .leading, spacing: 0) {
                 PlanList(plan: Plan(spec.wrappedValue))
@@ -67,6 +67,7 @@ struct SpecForm: View {
     @Binding var s: SetupSpec
     let inv: Inventory
     @Binding var rootPassword: String
+    @Binding var networkFilter: String
     let switchProject: (String) -> Void
 
     var body: some View {
@@ -114,7 +115,15 @@ struct SpecForm: View {
                 optional("OS 볼륨", $s.osVolumeType, inv.volumeTypes.map(\.name), "기본값")
                 optional("데이터 볼륨", $s.dataVolumeType, inv.volumeTypes.map(\.name), "기본값")
             }
-            ForEach($s.networks) { $n in NetworkSection(n: $n, vip: $s.vipIP, vmNames: s.vmNames.map(\.name), inv: inv) }
+            Section {
+                TextField("보일 네트워크", text: $networkFilter, prompt: Text("전체"), axis: .vertical)
+            } header: { Text("네트워크 목록 줄이기") } footer: {
+                Text("쓰는 네트워크 이름만 / 나 쉼표로 나눠 적으면 아래 목록에 그것만 나옵니다. 이 Mac에만 저장합니다.").font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach($s.networks) { $n in
+                NetworkSection(n: $n, vip: $s.vipIP, vmNames: s.vmNames.map(\.name), inv: inv,
+                               networks: Inventory.usable(inv.networks, filter: networkFilter))
+            }
             Section {
                 SearchPicker(label: "키페어", selection: $s.keypair, choices: inv.keypairs.map { Choice(id: $0, title: $0) }, none: "사용 안 함")
                 SecureField("root 초기 비밀번호 (선택)", text: $rootPassword)
@@ -153,6 +162,7 @@ struct NetworkSection: View {
     @Binding var vip: String
     let vmNames: [String]
     let inv: Inventory
+    let networks: [Item]
 
     var body: some View {
         let subnets = inv.subnets.filter { $0.networkID == n.networkID }
@@ -160,7 +170,7 @@ struct NetworkSection: View {
             if n.role == .ceph { Toggle("ceph 포트 만들기", isOn: $n.enabled) }
             if n.enabled {
                 SearchPicker(label: "네트워크", selection: Binding(get: { n.networkID }, set: { if n.networkID != $0 { n.networkID = $0; n.subnetID = nil } }),
-                             choices: inv.networks.map { net in
+                             choices: (networks + inv.networks.filter { $0.id == n.networkID && !networks.contains($0) }).map { net in
                                  Choice(id: net.id, title: net.name, detail: inv.subnets.filter { $0.networkID == net.id }.map(\.cidr).joined(separator: ", "))
                              })
                 if n.role.hasIP {

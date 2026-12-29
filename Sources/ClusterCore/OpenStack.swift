@@ -44,7 +44,7 @@ public final class OpenStack: Sendable {
         [ -r \(path) ] || { echo "openrc 파일을 읽을 수 없습니다: "\(path) >&2; exit 90; }
         source \(path) </dev/null >/dev/null || { echo "openrc 적용에 실패했습니다." >&2; exit 90; }
         \(scope)
-        command -v openstack >/dev/null || { echo "openstack 명령을 찾을 수 없습니다. '먼저 실행할 명령'에 가상환경 활성화 명령을 넣어 보세요." >&2; exit 91; }
+        command -v openstack >/dev/null || { echo "openstack 명령을 찾을 수 없습니다. 고급 설정의 '먼저 실행할 명령'에 가상환경 활성화 명령을 넣어 보세요." >&2; exit 91; }
 
         """
     }

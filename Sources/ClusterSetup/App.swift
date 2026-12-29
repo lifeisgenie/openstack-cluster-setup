@@ -159,6 +159,13 @@ struct LoginView: View {
 
 struct OpenrcView: View {
     @EnvironmentObject var m: AppModel
+    @State private var manual = false
+    @State private var advanced = false
+
+    /// 파일이 바뀌면 전에 고른 프로젝트는 맞지 않을 수 있어 비운다.
+    private func setPath(_ p: String) {
+        if p != m.cloud.openrc { m.cloud = CloudEnv(openrc: p, before: m.cloud.before) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -168,14 +175,25 @@ struct OpenrcView: View {
                 if m.openrcs.isEmpty {
                     Text("openrc 파일을 자동으로 찾지 못했습니다. 경로를 직접 적어 주세요.")
                 } else {
-                    Picker("찾은 파일", selection: Binding(get: { m.cloud.openrc }, set: { m.cloud = CloudEnv(openrc: $0, before: m.cloud.before) })) {
-                        ForEach(m.openrcs, id: \.self) { Text($0).tag($0) }
-                        if !m.openrcs.contains(m.cloud.openrc) { Text("직접 입력").tag(m.cloud.openrc) }
+                    Picker("openrc 파일", selection: Binding(get: { manual ? nil : m.cloud.openrc }, set: {
+                        manual = $0 == nil
+                        setPath($0 ?? "")
+                    })) {
+                        ForEach(m.openrcs, id: \.self) { Text($0).tag(Optional($0)) }
+                        Divider()
+                        Text("직접 입력").tag(String?.none)
                     }
                 }
-                TextField("파일 경로", text: Binding(get: { m.cloud.openrc }, set: { if $0 != m.cloud.openrc { m.cloud = CloudEnv(openrc: $0, before: m.cloud.before) } }), prompt: Text("예: /root/contrabass-openrc"))
-                TextField("먼저 실행할 명령 (선택)", text: $m.cloud.before, prompt: Text("예: source /opt/venv/bin/activate"))
-            }.formStyle(.grouped).scrollDisabled(true).frame(height: 190)
+                if manual {
+                    TextField("파일 경로", text: Binding(get: { m.cloud.openrc }, set: setPath), prompt: Text("예: /root/contrabass-openrc"))
+                }
+                DisclosureGroup("고급 설정", isExpanded: $advanced) {
+                    TextField(text: $m.cloud.before, prompt: Text("예: source /opt/venv/bin/activate")) {
+                        Text("먼저 실행할 명령")
+                        Text("openstack 명령이 가상환경 안에 있을 때만 적습니다.")
+                    }
+                }
+            }.formStyle(.grouped).scrollDisabled(true).frame(height: 125 + (manual ? 38 : 0) + (advanced ? 55 : 0))
             HStack {
                 Button("다른 서버로 로그인") { m.disconnect() }
                 Spacer()
@@ -183,6 +201,10 @@ struct OpenrcView: View {
             }
         }
         .frame(width: 600).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            manual = !m.openrcs.contains(m.cloud.openrc)
+            advanced = !m.cloud.before.isEmpty
+        }
     }
 }
 

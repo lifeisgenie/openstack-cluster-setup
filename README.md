@@ -26,6 +26,7 @@ VM당 데이터 볼륨이 2개 이상이면 `sjhan-data-vol1-1`, `sjhan-data-vol
 - ops 포트(Portal은 portal1~3 포트)에 VIP를 `allowed_address_pairs`로 자동 등록 (끌 수 있음)
 - VM 3대를 서로 다른 컴퓨트 호스트에 분산 배치 (Portal은 deploy 제외). 기본은 "가능하면 분산"이고 "반드시 분산"이나 끄기를 고를 수 있음
 - ops 포트와 VIP의 고정 IP는 직접 입력이 기본. 자동 할당도 켤 수 있음
+- 쓰는 네트워크만 목록에 나오게 줄이기. 적은 이름은 각자의 Mac에만 저장
 - ovs 포트는 IP 없이 만들고 port security 해제. Nova Xena 이하에서는 VM을 부팅한 뒤 연결
 - 실패하거나 중단하면 이번 실행에서 만든 것만 정리
 - 이 앱이 만든 환경만 모아 보고 한 번에 삭제 (`ocs_env` 태그/속성으로 구분)
@@ -59,5 +60,5 @@ xattr -dr com.apple.quarantine "/Applications/OpenStack Cluster Setup.app"
 ```bash
 swift build               # Xcode 없이 Command Line Tools만으로 빌드
 scripts/test.sh           # Docker로 가짜 서버를 띄워 전체 테스트
-scripts/package.sh 0.5.0  # dist/에 DMG 생성
+scripts/package.sh 0.5.1  # dist/에 DMG 생성
 ```

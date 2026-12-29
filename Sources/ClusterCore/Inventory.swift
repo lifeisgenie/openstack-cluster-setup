@@ -4,6 +4,7 @@ public struct Item: Identifiable, Hashable, Sendable {
     public var id: String
     public var name: String
     public var detail = ""
+    public init(id: String, name: String, detail: String = "") { self.id = id; self.name = name; self.detail = detail }
 }
 public struct ImageInfo: Identifiable, Hashable, Sendable {
     public var id, name: String
@@ -147,6 +148,15 @@ public struct Inventory: Sendable {
             }
             + ports
             + (r["volume"] ?? []).map { make(.volume, $0, $0["Properties"], nil) }
+    }
+
+    /// `filter`에 적은 이름의 네트워크만 남긴다. 이름은 / , 줄바꿈이나 띄어쓰기로 나눈다.
+    /// 네트워크 이름이 공개 코드에 들어가지 않도록 목록은 각자의 Mac에만 저장한다.
+    public static func usable(_ all: [Item], filter: String) -> [Item] {
+        let names = Set((filter.components(separatedBy: CharacterSet(charactersIn: "/,\n")) + filter.components(separatedBy: CharacterSet(charactersIn: "/, \n")))
+            .map { $0.trimmingCharacters(in: .whitespaces) })
+        let known = all.filter { names.contains($0.name) }
+        return known.isEmpty ? all : known   // 하나도 없으면 아무것도 못 고르게 되므로 전부 보여준다.
     }
 
     static func items(_ rows: [[String: Any]]?) -> [Item] {

@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 docker build -q -t ocs-fake Tests/fake >/dev/null &
 b=$!
-swift build --product selftest 2>&1 | grep -E 'error|warning: [^'"'"']|complete' || true
+# 빌드가 실패하면 이전 실행 파일로 테스트하지 않도록 여기서 멈춘다.
+out=$(swift build --product selftest 2>&1) || { echo "$out"; exit 1; }
 wait $b
 names=(); trap 'docker rm -f "${names[@]}" >/dev/null 2>&1; rm -rf "$log"' EXIT
 log=$(mktemp -d); pids=(); port=2231

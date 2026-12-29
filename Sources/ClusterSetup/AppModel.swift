@@ -1,26 +1,21 @@
 import ClusterCore
-import Security
 import SwiftUI
 
-/// 앱 버전이 바뀌면(임시 서명) macOS가 접근을 허용할지 묻고, 답할 때까지 호출이 멈춘다.
-/// 메인 스레드에서 부르면 창까지 멈추므로 반드시 백그라운드에서 부른다.
-enum Keychain {
-    private static func query(_ account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "OpenStackClusterSetup", kSecAttrAccount as String: account]
+/// 0.4.0까지는 서버 비밀번호를 키체인에 저장했다. 이제 저장하지 않으므로 남아 있는 것을 지운다.
+/// 임시 서명이라 버전마다 다른 앱으로 취급돼서 SecItemDelete는 -25244로 거부된다. macOS의 security 명령은 묻지 않고 지운다.
+enum OldPasswords {
+    /// 모두 없어졌으면 true
+    static func remove(_ accounts: [String]) -> Bool {
+        accounts.map { a in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+            p.arguments = ["delete-generic-password", "-s", "OpenStackClusterSetup", "-a", a]
+            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return false }
+            p.waitUntilExit()
+            return [0, 44].contains(p.terminationStatus)   // 44: 저장된 것이 없음
+        }.allSatisfy { $0 }
     }
-    static func load(_ account: String) -> String? {
-        var q = query(account), r: CFTypeRef?
-        q[kSecReturnData as String] = true
-        guard SecItemCopyMatching(q as CFDictionary, &r) == errSecSuccess, let d = r as? Data else { return nil }
-        return String(decoding: d, as: UTF8.self)
-    }
-    static func save(_ account: String, _ password: String) {
-        delete(account)
-        var q = query(account)
-        q[kSecValueData as String] = Data(password.utf8)
-        SecItemAdd(q as CFDictionary, nil)
-    }
-    static func delete(_ account: String) { SecItemDelete(query(account) as CFDictionary) }
 }
 
 struct SavedServer: Codable, Identifiable, Equatable {
@@ -79,6 +74,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 이전 버전이 저장한 비밀번호를 한 번만 지운다. 창이 멈추지 않도록 백그라운드에서 한다.
+    func removeOldPasswords() {
+        guard !UserDefaults.standard.bool(forKey: "oldPasswordsRemoved") else { return }
+        let accounts = servers.map(\.id)
+        Task.detached {
+            if OldPasswords.remove(accounts) { UserDefaults.standard.set(true, forKey: "oldPasswordsRemoved") }
+        }
+    }
+
     // MARK: 업데이트
 
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
@@ -106,9 +110,28 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 새 버전으로 바꾸고 앱을 다시 연다. 만드는 중에는 하지 않는다.
+    func installUpdate() {
+        guard build?.running != true else { return }
+        perform("새 버전으로 업데이트하는 중… 끝나면 앱이 다시 열립니다.") {
+            let app = Bundle.main.bundleURL
+            if let b = Installer.blocker(app) { throw AppError(b) }
+            let r = try await Updates.release()
+            guard Updates.isNewer(r.version, than: Self.version) else { throw AppError("이미 최신 버전입니다.") }
+            let dmg = try await Installer.download(r)
+            do {
+                // terminate는 돌아오지 않으므로 그 전에 임시 파일을 지운다.
+                defer { try? FileManager.default.removeItem(at: dmg) }
+                try await Installer.install(dmg: dmg, sha256: r.sha256, version: r.version, over: app)
+            }
+            try Installer.relaunchAfterExit(app)
+            NSApp.terminate(nil)
+        }
+    }
+
     // MARK: 접속
 
-    func connect(_ login: Login, password: String, remember: Bool) {
+    func connect(_ login: Login, password: String) {
         perform("\(login.host)에 로그인하는 중…") { [self] in
             let s = try SSHSession(login)
             do { try await s.connect(password: password) } catch { s.close(); throw error }
@@ -117,10 +140,6 @@ final class AppModel: ObservableObject {
             servers.removeAll { $0.id == login.id }
             servers.insert(SavedServer(login: login, cloud: old?.cloud), at: 0)
             Store.save("servers", servers)
-            Task.detached {
-                if !remember { Keychain.delete(login.id) }
-                else if Keychain.load(login.id) != password { Keychain.save(login.id, password) }
-            }
             openrcs = (try? await OpenStack.findOpenrc(s)) ?? []
             cloud = old?.cloud ?? CloudEnv(openrc: openrcs.first ?? "")
             phase = .openrc
@@ -130,7 +149,6 @@ final class AppModel: ObservableObject {
     func forget(_ s: SavedServer) {
         servers.removeAll { $0.id == s.id }
         Store.save("servers", servers)
-        Task.detached { Keychain.delete(s.id) }
     }
 
     func useCloud() {

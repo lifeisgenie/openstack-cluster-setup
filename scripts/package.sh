@@ -2,7 +2,7 @@
 # dist/OpenStack-Cluster-Setup-<버전>.dmg 를 만든다. Apple Silicon과 Intel 모두 지원한다.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="${1:-0.4.0}"
+VERSION="${1:-0.5.0}"
 APP="OpenStack Cluster Setup"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 pids=()

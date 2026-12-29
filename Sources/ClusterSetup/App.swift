@@ -11,7 +11,7 @@ struct ClusterSetupApp: App {
         Window("OpenStack Cluster Setup", id: "main") {
             RootView().environmentObject(model)
                 .frame(minWidth: 960, minHeight: 640)
-                .onAppear { delegate.model = model; model.checkUpdate(manual: false) }
+                .onAppear { delegate.model = model; model.removeOldPasswords(); model.checkUpdate(manual: false) }
         }
         .commands {
             CommandGroup(after: .appInfo) { Button("업데이트 확인…") { model.checkUpdate(manual: true) } }
@@ -27,6 +27,12 @@ final class Delegate: NSObject, NSApplicationDelegate {
         signal(SIGPIPE, SIG_IGN)
         #if DEBUG
         Snapshots.runIfRequested()
+        // 개발용: 버튼을 누른 것처럼 바로 업데이트한다.
+        if ProcessInfo.processInfo.environment["OCS_UPDATE_NOW"] != nil {
+            Task { @MainActor in try? await Task.sleep(nanoseconds: 1_500_000_000); model?.installUpdate()
+                while model?.error == nil { try? await Task.sleep(nanoseconds: 200_000_000) }
+                try? model?.error?.message.write(toFile: "/tmp/ocs-update-error.txt", atomically: true, encoding: .utf8) }
+        }
         #endif
     }
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { true }
@@ -51,7 +57,10 @@ struct RootView: View {
                 HStack {
                     Label("새 버전 \(v)이 나왔습니다. (지금 버전 \(AppModel.version))", systemImage: "arrow.down.circle.fill")
                     Spacer()
-                    Button("다운로드 페이지 열기") { NSWorkspace.shared.open(Updates.page) }
+                    Button("바뀐 점 보기") { NSWorkspace.shared.open(Updates.page) }
+                    Button("지금 업데이트") { m.installUpdate() }.buttonStyle(.borderedProminent)
+                        .disabled(m.build?.running == true)
+                        .help(m.build?.running == true ? "만들기가 끝나면 업데이트할 수 있습니다." : "앱을 바꾸고 다시 엽니다. 서버에는 다시 로그인해야 합니다.")
                     Button { m.newVersion = nil } label: { Image(systemName: "xmark") }
                         .buttonStyle(.borderless).help("이번에는 닫기").accessibilityLabel("새 버전 알림 닫기")
                 }.padding(.horizontal, 14).padding(.vertical, 8).background(Color.accentColor.opacity(0.15))
@@ -95,10 +104,9 @@ struct LoginView: View {
     @State private var port = "22"
     @State private var user = "root"
     @State private var password = ""
-    @State private var remember = true
-    @State private var loading: String?   // 키체인에서 비밀번호를 읽고 있는 서버
+    @FocusState private var typing: Bool
 
-    private func go() { m.connect(Login(host: host.trimmingCharacters(in: .whitespaces), port: Int(port) ?? 0, user: user), password: password, remember: remember) }
+    private func go() { m.connect(Login(host: host.trimmingCharacters(in: .whitespaces), port: Int(port) ?? 0, user: user), password: password) }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -129,9 +137,8 @@ struct LoginView: View {
                     TextField("서버 IP", text: $host, prompt: Text("예: 192.0.2.10"))
                     TextField("SSH 포트", text: $port)
                     TextField("계정", text: $user)
-                    SecureField("비밀번호", text: $password, prompt: loading == nil ? nil : Text("키체인 접근을 기다리는 중…")).onSubmit(go)
-                    Toggle("비밀번호를 이 Mac의 키체인에 저장", isOn: $remember)
-                }.formStyle(.grouped).scrollDisabled(true).frame(height: 260)
+                    SecureField("비밀번호", text: $password).focused($typing).onSubmit(go)
+                }.formStyle(.grouped).scrollDisabled(true).frame(height: 220)
                 HStack {
                     Spacer()
                     Button("로그인", action: go).keyboardShortcut(.defaultAction).controlSize(.large)
@@ -146,13 +153,7 @@ struct LoginView: View {
     private func fill(_ s: SavedServer) {
         host = s.login.host; port = String(s.login.port); user = s.login.user
         password = ""
-        loading = s.id
-        Task {
-            let saved = await Task.detached { Keychain.load(s.id) }.value
-            guard loading == s.id else { return }   // 그사이 다른 서버를 골랐다
-            loading = nil
-            if password.isEmpty, let saved { password = saved }
-        }
+        typing = true   // 저장된 서버를 고르면 비밀번호만 치면 된다.
     }
 }
 

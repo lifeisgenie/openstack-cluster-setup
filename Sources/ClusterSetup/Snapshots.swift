@@ -52,7 +52,7 @@ enum Snapshots {
                 m.servers = []
                 try await shot("1-login")
                 m.newVersion = "9.9.9"; try await shot("1b-update"); m.newVersion = nil
-                m.connect(Login(host: "127.0.0.1", port: port), password: "test-only", remember: false)
+                m.connect(Login(host: "127.0.0.1", port: port), password: "test-only")
                 try await idle(); try await shot("2-openrc")
                 m.useCloud(); try await idle(); try await shot("3-mode")
                 m.spec = SetupSpec(mode: .engine)

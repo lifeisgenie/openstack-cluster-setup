@@ -70,6 +70,56 @@ if let want = ProcessInfo.processInfo.environment["OCS_TEST_LATEST"] {
     do { let v = try await Updates.latest(); check(v == want, "GitHub 최신 버전", v) } catch { check(false, "GitHub 최신 버전", error.localizedDescription) }
 }
 
+let feed: [String: Any] = ["tag_name": "v1.2.0", "assets": [
+    ["browser_download_url": "https://evil.example/a.dmg", "digest": "sha256:aa"],
+    ["browser_download_url": "https://github.com/lifeisgenie/openstack-cluster-setup/releases/download/v1.2.0/a.dmg", "digest": "sha256:bb"]]]
+check((try? Updates.release(feed))?.sha256 == "bb", "공식 저장소의 DMG만 고름")
+check((try? Updates.release(["tag_name": "v1.2.0", "assets": []])) == nil, "DMG 없는 Release 거부")
+
+/// 작은 가짜 앱과 DMG로 앱 교체를 확인한다.
+func installer() async throws {
+    let fm = FileManager.default
+    let d = fm.temporaryDirectory.appendingPathComponent("ocs install \(UUID().uuidString)")
+    try fm.createDirectory(at: d, withIntermediateDirectories: true); defer { try? fm.removeItem(at: d) }
+    @discardableResult func sh(_ s: String) throws -> String {
+        let p = Process(), o = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash"); p.arguments = ["-ec", s]; p.currentDirectoryURL = d; p.standardOutput = o
+        try p.run(); let r = o.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw AppError("준비 실패: \(s)") }
+        return String(decoding: r, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    func app(_ dir: String, _ version: String, after: String = "") throws {
+        try sh("""
+        c="\(dir)/My App.app/Contents"; mkdir -p "$c/MacOS"; cp /usr/bin/true "$c/MacOS/x"
+        plutil -create xml1 "$c/Info.plist"; plutil -insert CFBundleExecutable -string x "$c/Info.plist"
+        plutil -insert CFBundleIdentifier -string \(Installer.bundleID) "$c/Info.plist"; plutil -insert CFBundleShortVersionString -string \(version) "$c/Info.plist"
+        codesign -f -s - "\(dir)/My App.app" 2>/dev/null; \(after)
+        """)
+    }
+    func dmg(_ name: String, _ version: String, after: String = "") throws -> (URL, String) {
+        try app(name, version, after: after)
+        try sh("hdiutil create -quiet -srcfolder \(name) -format UDZO \(name).dmg")
+        return (d.appendingPathComponent("\(name).dmg"), String(try sh("shasum -a 256 \(name).dmg").prefix(64)))
+    }
+    try app("installed", "1.0.0")
+    let target = d.appendingPathComponent("installed/My App.app")
+    func now() throws -> String { try sh("plutil -extract CFBundleShortVersionString raw 'installed/My App.app/Contents/Info.plist'") }
+    func refused(_ label: String, _ f: (URL, String), _ version: String, _ want: String) async throws {
+        do { try await Installer.install(dmg: f.0, sha256: f.1, version: version, over: target); check(false, label) }
+        catch { let v = try now(); check(error.localizedDescription.contains(want) && v == "1.0.0", label, "\(v) \(error.localizedDescription)") }
+    }
+    let good = try dmg("good", "2.0.0")
+    try await refused("체크섬이 다르면 교체 안 함", (good.0, String(repeating: "0", count: 64)), "2.0.0", "다릅니다")
+    try await refused("버전이 다르면 교체 안 함", good, "3.0.0", "버전이 아닙니다")
+    try await refused("서명이 깨지면 교체 안 함", try dmg("bad", "2.0.0", after: "echo x >> 'bad/My App.app/Contents/MacOS/x'"), "2.0.0", "서명")
+    try await Installer.install(dmg: good.0, sha256: good.1, version: "2.0.0", over: target)
+    check(try now() == "2.0.0", "앱 교체")
+    try sh("codesign --verify --strict 'installed/My App.app'")
+    check(try sh("ls -A installed; ls -d \"$TMPDIR\"/ocs-mount-* 2>/dev/null || true") == "My App.app", "교체 뒤 남은 파일 없음")
+    check(Installer.blocker(URL(fileURLWithPath: "/Volumes/X/My App.app")) != nil && Installer.blocker(URL(fileURLWithPath: "/usr/bin/x.app")) != nil && Installer.blocker(target) == nil, "바꿀 수 없는 위치 안내")
+}
+if part == "install" { do { try await installer() } catch { check(false, "앱 교체 테스트 중단", error.localizedDescription) } }
+
 func integration(_ port: Int) async throws {
     let login = Login(host: "127.0.0.1", port: port)
     await SSHSession.forgetHostKey("127.0.0.1", port: port)

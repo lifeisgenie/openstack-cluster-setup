@@ -14,6 +14,7 @@ for part in build portal transfer; do
   ( sleep 1; OCS_TEST_PORT=$port OCS_TEST_PART=$part .build/debug/selftest >"$log/$part" 2>&1 ) & pids+=($!)
   port=$((port + 1))
 done
+OCS_TEST_PART=install .build/debug/selftest >"$log/install" 2>&1 & pids+=($!)
 rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done
-for part in build portal transfer; do echo "== $part"; cat "$log/$part"; done
+for part in build portal transfer install; do echo "== $part"; cat "$log/$part"; done
 exit $rc

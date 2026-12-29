@@ -7,6 +7,8 @@ from unittest.mock import MagicMock
 if not os.environ.get("OS_AUTH_URL"):
     sys.exit("Missing value auth-url required for auth plugin password")
 argv = sys.argv[1:]
+api = "2.1"
+if argv[0] == "--os-compute-api-version": api, argv = argv[1], argv[2:]
 eps = {}
 for g in ("openstack.common", "openstack.compute.v2", "openstack.network.v2", "openstack.image.v2",
           "openstack.volume.v3", "openstack.identity.v3"):
@@ -20,6 +22,7 @@ else:
     sys.exit(f"unknown command {argv}")
 app = MagicMock()
 app.client_manager.is_network_endpoint_enabled.return_value = True
+if name == "server_group_create" and "soft-anti-affinity" in argv and api != "2.15": sys.exit("--os-compute-api-version 2.15 or greater is required")
 a = eps[name].load()(app, MagicMock()).get_parser(name).parse_args(argv[n:])
 
 with open("/tmp/calls.log", "a") as f:
@@ -27,6 +30,7 @@ with open("/tmp/calls.log", "a") as f:
 lock = open("/tmp/lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX)
 P = "/tmp/state.json"
 S = json.load(open(P)) if os.path.exists(P) else {"server": [], "port": [], "volume": [], "ip": 10}
+S.setdefault("group", [])
 def save(): json.dump(S, open(P, "w"))
 def out(x): print(json.dumps(x))
 def props(p): return dict(p or {})
@@ -50,6 +54,7 @@ elif name == "security_group_list": out([dict(ID="sg1", Name="allow-ssh", Projec
 elif name == "limits_show": out([dict(Name="maxTotalCores", Value=100), dict(Name="totalCoresUsed", Value=0), dict(Name="maxTotalInstances", Value=-1)])
 elif name == "port_create":
     if a.network not in nets: bad("no network")
+    if os.path.exists("/tmp/fail") and open("/tmp/fail").read().strip() == a.name: bad("fake failure")
     ip = None
     for f in a.fixed_ip or []: ip = f.get("ip-address", ip)
     if a.no_fixed_ip: ip = ""
@@ -61,7 +66,16 @@ elif name == "volume_create":
     if a.name == os.environ.get("FAKE_FAIL") or (os.path.exists("/tmp/fail") and open("/tmp/fail").read().strip() == a.name): bad("VolumeLimitExceeded: fake failure")
     r = dict(id=str(uuid.uuid4()), proj=proj, name=a.name, size=a.size, image=a.image, props=props(a.properties if hasattr(a, "properties") else a.property), t=now)
     S["volume"].append(r); save(); out(dict(id=r["id"], status="creating"))
+elif name == "server_group_create":
+    r = dict(id=str(uuid.uuid4()), proj=proj, name=a.name, policy=a.policy); S["group"].append(r); save(); out(dict(id=r["id"], name=a.name, policies=a.policy))
+elif name == "server_group_list": out([dict(ID=g["id"], Name=g["name"], Policies=g["policy"]) for g in mine(S["group"])])
+elif name == "server_group_delete":
+    if os.path.exists("/tmp/failgroup"): bad("fake group failure")
+    S["group"] = [g for g in S["group"] if g["id"] not in a.server_group]; save()
 elif name == "server_create":
+    hint = (a.hints or {}).get("group")
+    hint = hint[0] if isinstance(hint, list) else hint
+    if hint and hint not in [g["id"] for g in mine(S["group"])]: bad("bad group hint")
     vols = {v["id"]: v for v in S["volume"]}; ports = {p["id"]: p for p in S["port"]}
     bdm = a.block_device_mapping or []
     use = [a.volume] + [m["uuid"] for m in bdm]
@@ -73,7 +87,7 @@ elif name == "server_create":
         if ports[p]["proj"] != proj: bad(f"Port {p} not usable for instance. (HTTP 400)")
         if not ports[p]["ip"] and os.path.exists("/tmp/oldnova"): bad(f"Port {p} requires a FixedIP in order to be used. (HTTP 400)")
     for p in nics: ports[p]["server"] = a.server_name
-    r = dict(id=str(uuid.uuid4()), proj=proj, name=a.server_name, props=props(getattr(a, "properties", None)), nics=nics, vols=use,
+    r = dict(id=str(uuid.uuid4()), proj=proj, name=a.server_name, props=props(getattr(a, "properties", None)), nics=nics, vols=use, group=hint, host=f"compute{len(S['server']) % 3 + 1}",
              ud=open(a.user_data).read() if a.user_data else None, t=now)
     S["server"].append(r); save(); out(dict(id=r["id"], status="BUILD"))
 elif name == "server_add_port":
@@ -82,7 +96,7 @@ elif name == "server_add_port":
     s["nics"].append(a.port); save()
 elif name == "server_list":
     out([dict(ID=s["id"], Name=s["name"], Status="ACTIVE" if now - s["t"] > 4 else "BUILD",
-              Networks={p["net"]: [p["ip"]] for p in S["port"] if p["id"] in s["nics"]}, Properties=s["props"]) for s in mine(S["server"])])
+              Networks={p["net"]: [p["ip"]] for p in S["port"] if p["id"] in s["nics"]}, Properties=s["props"], Host=s["host"] if a.long else None) for s in mine(S["server"])])
 elif name == "port_list":
     out([{"ID": p["id"], "Name": p["name"], "Status": "ACTIVE", "Tags": p["tags"],
           "Fixed IP Addresses": [dict(subnet_id="x", ip_address=p["ip"])] if p["ip"] else []} for p in S["port"] if a.project in (None, p["proj"])])

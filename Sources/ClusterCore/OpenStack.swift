@@ -89,7 +89,8 @@ public final class OpenStack: Sendable {
     // MARK: 생성
 
     public static func steps(_ plan: Plan) -> [StepState] {
-        plan.ports.map { StepState(id: $0.name, kind: "포트") } + plan.volumes.map { StepState(id: $0.name, kind: "볼륨") }
+        (plan.serverGroup.map { [StepState(id: $0.name, kind: "서버 그룹")] } ?? [])
+            + plan.ports.map { StepState(id: $0.name, kind: "포트") } + plan.volumes.map { StepState(id: $0.name, kind: "볼륨") }
             + plan.vms.map { StepState(id: $0.name, kind: "VM") }
     }
 
@@ -118,15 +119,32 @@ public final class OpenStack: Sendable {
             do { update(name, .done, try await body()) }
             catch { update(name, .failed(error.localizedDescription), ""); throw error }
         }
-        @Sendable func makePort(_ p: PortPlan, _ vip: String?) async throws -> String {
-            let r = try await create(Commands.port(p, plan: plan, vipIP: vip))
+        @Sendable func makePort(_ p: PortPlan, _ vip: String?, group: String? = nil) async throws -> String {
+            let r = try await create(Commands.port(p, plan: plan, vipIP: vip, groupID: group))
             await ids.set(p.name, r.id)
             return Inventory.findIPs(r.json["fixed_ips"]).first ?? (p.role.hasIP ? "" : "IP 없음")
         }
 
-        // 1. VIP를 먼저 만들어야 나머지 포트에 허용 주소로 넣을 수 있다.
+        // 1. 서버 그룹. 바로 다음에 만드는 VIP 포트에 ID를 적어 두어야 나중에 찾아서 지울 수 있다.
+        if let g = plan.serverGroup {
+            try await step(g.name) {
+                await ids.set(g.name, try await create(Commands.serverGroup(g)).id)
+                return g.policy.title
+            }
+        }
+        let groupID = await plan.serverGroup.flatMap { [map = ids.map] in map[$0.name] }
+
+        // VIP를 먼저 만들어야 나머지 포트에 허용 주소로 넣을 수 있다.
         let vip = Holder()
-        try await step(plan.vip.name) { let ip = try await makePort(plan.vip, nil); await vip.set(ip); return ip }
+        do { try await step(plan.vip.name) { let ip = try await makePort(plan.vip, nil, group: groupID); await vip.set(ip); return ip } }
+        catch {
+            // ID를 적어 둘 포트가 없으니 여기서 지운다. 중단한 경우에도 지우도록 취소가 이어지지 않는 새 Task에서 한다.
+            if let groupID, let g = plan.serverGroup {
+                let gone = await Task { (try? await self.sh(Shell.join(["openstack", "server", "group", "delete", groupID]) + " </dev/null")) != nil }.value
+                update(g.name, gone ? .waiting : .failed("지우지 못했습니다. 직접 지워 주세요: \(groupID)"), gone ? "다시 지움" : "")
+            }
+            throw error
+        }
         let vipIP = await vip.value
         guard !vipIP.isEmpty else { throw AppError("VIP 포트에 IP가 할당되지 않았습니다. 네트워크에 서브넷이 있는지 확인하세요.") }
 
@@ -177,9 +195,13 @@ public final class OpenStack: Sendable {
         }
         let all = await ids.map
         let servers = Dictionary(uniqueKeysWithValues: plan.vms.map { (all[$0.name]!, $0.name) })
-        try await wait("server list", servers, ok: "active", minutes: 15) { name, st in
-            update(name, st == "active" ? .done : .running, st)
-        } failed: { update($0, .failed("상태: \($1)"), "") }
+        do {
+            try await wait("server list --long", servers, ok: "active", minutes: 15) { name, st in
+                update(name, st.hasPrefix("active") ? .done : .running, st)
+            } failed: { update($0, .failed("상태: \($1)"), "") }
+        } catch let e as AppError where plan.serverGroup?.policy == .strict {
+            throw AppError(e.message + " ‘반드시 분산’은 VM 3대를 받을 컴퓨트 호스트가 3대 이상 있어야 합니다.")
+        }
 
         let attach = await late.map
         try await each(plan.vms.filter { attach[$0.name] != nil }) { vm in
@@ -206,7 +228,9 @@ public final class OpenStack: Sendable {
                 let st = Inventory.str(r["Status"]).lowercased()
                 if st.hasPrefix("error") { failed(name, st); throw AppError("\(name)이(가) \(st) 상태가 됐습니다.") }
                 if st == ok { ready += 1 }
-                progress(name, st)
+                // admin이면 어느 호스트에 놓였는지도 나온다.
+                let host = Inventory.str(r["Host"])
+                progress(name, host.isEmpty || host == "None" ? st : "\(st), \(host)")
             }
             if ready == want.count { return }
             if Date() > end { throw AppError("\(Int(minutes))분을 기다렸지만 \(ok) 상태가 되지 않았습니다.") }
@@ -243,10 +267,16 @@ public final class OpenStack: Sendable {
     public func delete(_ targets: [Resource]) async throws {
         let mine = targets.filter { $0.env != nil }
         func ids(_ k: Resource.Kind) -> [String] { mine.filter { $0.kind == k }.map(\.id) }
-        let servers = ids(.server), ports = ids(.port), volumes = ids(.volume)
+        let servers = ids(.server), groups = ids(.group), volumes = ids(.volume)
+        // 서버 그룹의 ID가 적힌 포트는 그룹을 지운 뒤에만 지운다. 먼저 지우면 남은 그룹을 다시 찾을 수 없다.
+        let marked = mine.filter { $0.kind == .port && $0.group.map(groups.contains) == true }.map(\.id)
+        let ports = ids(.port).filter { !marked.contains($0) }
         var s = "fail=0\n"
         if !servers.isEmpty { s += "\(Shell.join(["openstack", "server", "delete", "--wait"] + servers)) </dev/null || fail=1\n" }
         if !ports.isEmpty { s += "\(Shell.join(["openstack", "port", "delete"] + ports)) </dev/null || fail=1\n" }
+        if !groups.isEmpty {
+            s += "if \(Shell.join(["openstack", "server", "group", "delete"] + groups)) </dev/null; then \(Shell.join(["openstack", "port", "delete"] + marked)) </dev/null || fail=1; else fail=1; fi\n"
+        }
         // VM에서 분리되는 데 시간이 걸릴 수 있어 몇 번 다시 시도한다.
         for v in volumes {
             let del = Shell.join(["openstack", "volume", "delete", v])

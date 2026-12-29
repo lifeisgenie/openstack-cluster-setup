@@ -9,10 +9,11 @@ OpenStack 위에 Engine / Portal 테스트 클러스터용 VM, 포트, 볼륨을
 
 | | Engine | Portal |
 |---|---|---|
-| VM | `sjhan-engine-vm1~3` | `sjhan-deploy`, `sjhan-master1~3` |
+| VM | `sjhan-engine1~3` | `sjhan-deploy`, `sjhan-portal1~3` |
 | VIP 포트 | `sjhan-vip-port` | `sjhan-portal-vip-port` |
-| 포트 | `sjhan-ops-port1~3`, `-ovs-port1~3`, `-ceph-port1~3`(선택) | `sjhan-deploy-port`, `sjhan-master1~3-port` |
-| OS 볼륨 | `sjhan-os-vol1~3` | `sjhan-deploy-os-vol`, `sjhan-master1~3-os-vol` |
+| 포트 | `sjhan-ops-port1~3`, `-ovs-port1~3`, `-ceph-port1~3`(선택) | `sjhan-deploy-port`, `sjhan-portal1~3-port` |
+| 서버 그룹 | `sjhan-server-group` | `sjhan-portal-server-group` |
+| OS 볼륨 | `sjhan-os-vol1~3` | `sjhan-deploy-os-vol`, `sjhan-portal1~3-os-vol` |
 | 데이터 볼륨 | `sjhan-data-vol1~3` | 선택: `sjhan-deploy-data-vol` 등 |
 
 VM당 데이터 볼륨이 2개 이상이면 `sjhan-data-vol1-1`, `sjhan-data-vol1-2`처럼 번호가 붙습니다.
@@ -22,7 +23,9 @@ VM당 데이터 볼륨이 2개 이상이면 `sjhan-data-vol1-1`, `sjhan-data-vol
 - 만들기 전 이름/IP 중복, 서브넷 범위, 쿼터 검사와 실행할 명령 미리보기
 - 프로젝트, 이미지(raw/qcow2/iso 표시), 인스턴스 유형, 네트워크, 서브넷, 보안 그룹, 키페어를 검색해서 선택
 - VM, 포트, 볼륨을 모두 같은 프로젝트에 생성. 기본은 openrc의 프로젝트이고 화면에서 바꿀 수 있음
-- ops 포트(Portal은 master 포트)에 VIP를 `allowed_address_pairs`로 자동 등록 (끌 수 있음)
+- ops 포트(Portal은 portal1~3 포트)에 VIP를 `allowed_address_pairs`로 자동 등록 (끌 수 있음)
+- VM 3대를 서로 다른 컴퓨트 호스트에 분산 배치 (Portal은 deploy 제외). 기본은 "가능하면 분산"이고 "반드시 분산"이나 끄기를 고를 수 있음
+- ops 포트와 VIP의 고정 IP는 직접 입력이 기본. 자동 할당도 켤 수 있음
 - ovs 포트는 IP 없이 만들고 port security 해제. Nova Xena 이하에서는 VM을 부팅한 뒤 연결
 - 실패하거나 중단하면 이번 실행에서 만든 것만 정리
 - 이 앱이 만든 환경만 모아 보고 한 번에 삭제 (`ocs_env` 태그/속성으로 구분)
@@ -56,5 +59,5 @@ xattr -dr com.apple.quarantine "/Applications/OpenStack Cluster Setup.app"
 ```bash
 swift build               # Xcode 없이 Command Line Tools만으로 빌드
 scripts/test.sh           # Docker로 가짜 서버를 띄워 전체 테스트
-scripts/package.sh 0.3.1  # dist/에 DMG 생성
+scripts/package.sh 0.4.0  # dist/에 DMG 생성
 ```

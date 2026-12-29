@@ -26,21 +26,27 @@ func portal() -> SetupSpec {
 }
 
 let e = Plan(engine())
-check(e.resourceCount == 19, "engine 리소스 19개", "\(e.resourceCount)")
-check(e.vms.map(\.name) == ["sjhan-engine-vm1", "sjhan-engine-vm2", "sjhan-engine-vm3"], "engine VM 이름")
+check(e.resourceCount == 20, "engine 리소스 20개", "\(e.resourceCount)")
+check(e.vms.map(\.name) == ["sjhan-engine1", "sjhan-engine2", "sjhan-engine3"], "engine VM 이름")
 check(e.ports.map(\.name).prefix(4) == ["sjhan-vip-port", "sjhan-ops-port1", "sjhan-ovs-port1", "sjhan-ceph-port1"], "engine 포트 이름")
 check(e.vms[0].dataVolumes.map(\.name) == ["sjhan-data-vol1"], "데이터 볼륨 1개 이름")
 var two = engine(); two.groups[0].dataSizes = [100, 200]
 check(Plan(two).vms[1].dataVolumes.map(\.name) == ["sjhan-data-vol2-1", "sjhan-data-vol2-2"], "데이터 볼륨 2개 이름")
 let p = Plan(portal())
-check(p.vms.map(\.name) == ["sjhan-deploy", "sjhan-master1", "sjhan-master2", "sjhan-master3"], "portal VM 이름")
-check(p.ports.map(\.name) == ["sjhan-portal-vip-port", "sjhan-deploy-port", "sjhan-master1-port", "sjhan-master2-port", "sjhan-master3-port"], "portal 포트 이름")
-check(p.volumes.map(\.name) == ["sjhan-deploy-os-vol", "sjhan-master1-os-vol", "sjhan-master2-os-vol", "sjhan-master3-os-vol"], "portal 볼륨 이름")
+check(p.vms.map(\.name) == ["sjhan-deploy", "sjhan-portal1", "sjhan-portal2", "sjhan-portal3"], "portal VM 이름")
+check(p.ports.map(\.name) == ["sjhan-portal-vip-port", "sjhan-deploy-port", "sjhan-portal1-port", "sjhan-portal2-port", "sjhan-portal3-port"], "portal 포트 이름")
+check(p.volumes.map(\.name) == ["sjhan-deploy-os-vol", "sjhan-portal1-os-vol", "sjhan-portal2-os-vol", "sjhan-portal3-os-vol"], "portal 볼륨 이름")
 let cmds = Commands.preview(p, withPassword: false)
-check(!cmds[1].contains("--allowed-address") && cmds[2].contains("--allowed-address"), "VIP 허용은 master에만")
+check(!cmds[2].contains("--allowed-address") && cmds[3].contains("--allowed-address"), "VIP 허용은 portal1~3에만")
 let ec = Commands.preview(e, withPassword: false)
-check(ec[2].contains("--disable-port-security") && ec[1].contains("--allowed-address"), "ovs는 port security 끔, ops는 VIP 허용")
-check(ec[2].contains("--no-fixed-ip") && !ec[1].contains("--no-fixed-ip"), "ovs 포트는 IP 없음")
+check(ec[3].contains("--disable-port-security") && ec[2].contains("--allowed-address"), "ovs는 port security 끔, ops는 VIP 허용")
+check(ec[3].contains("--no-fixed-ip") && !ec[2].contains("--no-fixed-ip"), "ovs 포트는 IP 없음")
+check(ec[0].contains("--policy soft-anti-affinity") && ec[0].hasSuffix("sjhan-server-group") && ec.filter { $0.contains("--hint") }.count == 3, "engine 3대 분산 배치", ec[0])
+check(p.serverGroup?.name == "sjhan-portal-server-group" && p.vms.map(\.spread) == [false, true, true, true], "portal은 deploy를 빼고 분산")
+check(!Inventory().validate(SetupSpec(mode: .portal)).contains { $0.contains("master") }, "안내 문구에 옛 이름이 없음")
+var noSpread = engine(); noSpread.spread = .off
+check(Plan(noSpread).serverGroup == nil && !Commands.preview(Plan(noSpread), withPassword: false).contains { $0.contains("group=") || $0.contains("ocs_group") }, "분산 배치 끄기")
+check(engine().networks.map(\.autoIP) == [false, true, true] && portal().networks[0].autoIP, "ops만 IP 직접 입력이 기본")
 var noVIP = engine(); noVIP.networks[0].allowVIP = false
 check(!Commands.preview(Plan(noVIP), withPassword: false).contains { $0.contains("--allowed-address") }, "VIP 자동 등록 끄기")
 var noSec = engine(); noSec.networks[0].portSecurity = false
@@ -49,6 +55,10 @@ var stale = engine(); stale.networks[1].ips[0] = "10.20.0.9"; stale.networks[1].
 check(Plan(stale).vms[0].ports[1].ip.isEmpty && Plan(stale).vms[0].ports[1].subnetID == nil, "저장된 ovs IP 무시")
 let oldJSON = #"{"role":"ops","enabled":true,"portSecurity":true,"ips":["","",""]}"#
 check((try? JSONDecoder().decode(NetworkSpec.self, from: Data(oldJSON.utf8)))?.allowVIP == true, "0.1.x 설정 읽기")
+var saved = try JSONSerialization.jsonObject(with: JSONEncoder().encode(engine())) as! [String: Any]
+saved["spread"] = nil
+saved["networks"] = (saved["networks"] as! [[String: Any]]).map { var n = $0; n["autoIP"] = nil; return n }
+check((try? JSONDecoder().decode(SetupSpec.self, from: JSONSerialization.data(withJSONObject: saved))) == engine(), "0.3.x 설정 읽기")
 check(!SetupSpec.isValidOwner("sj;rm") && !SetupSpec.isValidOwner("한") && !SetupSpec.isValidOwner("a\n") && SetupSpec.isValidOwner("sjhan"), "소유자 이름 검사")
 check(Shell.quote("a'b $x") == "'a'\\''b $x'", "셸 따옴표")
 check(IPv4.contains(cidr: "10.1.0.0/23", ip: "10.1.1.9") && !IPv4.contains(cidr: "10.1.0.0/24", ip: "10.1.1.9"), "CIDR")
@@ -85,11 +95,15 @@ func integration(_ port: Int) async throws {
     check(inv.projectName == "admin" && inv.securityGroups.map(\.id) == ["sg1"], "openrc의 프로젝트와 그 보안 그룹", inv.projectName)
     if part == "build" {
     var spec = engine()
-    spec.groups[0].dataSizes = [100, 200]; spec.vipIP = "10.10.0.200"; spec.networks[0].ips[0] = "10.10.0.201"
+    spec.groups[0].dataSizes = [100, 200]; spec.vipIP = "10.10.0.200"; spec.networks[0].ips = ["10.10.0.201", "10.10.0.202", "10.10.0.203"]
     spec.networks[0].subnetID = "sub-net-ops"; spec.networks[0].securityGroupID = "sg1"
     spec.keypair = "team-key"; spec.zone = "nova"; spec.osVolumeType = "ceph-ssd"; spec.dataVolumeType = "ceph-ssd"; spec.configDrive = true
     check(inv.validate(spec).isEmpty, "검사 통과", "\(inv.validate(spec))")
-    var bad = spec; bad.vipIP = "10.99.0.1"
+    var bad = spec; bad.vipIP = ""; bad.networks[0].ips[2] = ""
+    check(inv.validate(bad).contains { $0.contains("2개 남음") }, "ops IP를 비우면 거부", "\(inv.validate(bad))")
+    bad.networks[0].autoIP = true
+    check(inv.validate(bad).isEmpty, "자동 할당을 켜면 비워도 됨", "\(inv.validate(bad))")
+    bad = spec; bad.vipIP = "10.99.0.1"
     check(inv.validate(bad).contains { $0.contains("서브넷 범위") }, "서브넷 밖 IP 거부")
     bad = spec; bad.vipIP = "10.10.0.201"
     check(inv.validate(bad).contains { $0.contains("중복") }, "중복 IP 거부")
@@ -98,16 +112,30 @@ func integration(_ port: Int) async throws {
     try await os.build(plan, rootPassword: "p'w $x") { n, s, _ in if case .failed(let m) = s { print("  \(n): \(m)") } }
     inv = try await os.inventory()
     let env = inv.environments["sjhan-engine"] ?? []
-    check(env.count == plan.resourceCount && plan.resourceCount == 22, "engine 전체 생성(데이터 볼륨 2개씩)", "\(env.count)")
-    check(env.first { $0.vm == "sjhan-engine-vm1" }?.ips == ["10.10.0.201"], "고정 IP와 VM 태그")
+    check(env.count == plan.resourceCount && plan.resourceCount == 23, "engine 전체 생성(데이터 볼륨 2개씩)", "\(env.count)")
+    check(env.first { $0.vm == "sjhan-engine1" }?.ips == ["10.10.0.201"], "고정 IP와 VM 태그")
     check(inv.validate(spec).contains { $0.contains("이미 있습니다") }, "같은 이름 다시 만들기 거부")
     let state = try await ssh.run("cat /tmp/state.json").out
     let st = try JSONSerialization.jsonObject(with: Data(state.utf8)) as! [String: Any]
     let servers = st["server"] as! [[String: Any]], ports = st["port"] as! [[String: Any]], vols = st["volume"] as! [[String: Any]]
-    let vm1 = servers.first { $0["name"] as? String == "sjhan-engine-vm1" }!
+    let vm1 = servers.first { $0["name"] as? String == "sjhan-engine1" }!
     func names(_ rows: [[String: Any]], _ ids: Any?) -> [String] {
         (ids as! [String]).map { id in rows.first { $0["id"] as? String == id }!["name"] as! String }
     }
+    let sg = (st["group"] as! [[String: Any]])[0]
+    check(sg["policy"] as? String == "soft-anti-affinity" && servers.allSatisfy { $0["group"] as? String == sg["id"] as? String }, "VM 3대가 같은 서버 그룹")
+    // 그룹을 지우지 못하면 그 ID가 적힌 VIP 포트도 남아서 다시 지울 수 있어야 한다.
+    _ = try await ssh.run("touch /tmp/failgroup")
+    do { try await os.delete(env); check(false, "서버 그룹 삭제 실패 알림") } catch { check(error.localizedDescription.contains("fake group"), "서버 그룹 삭제 실패 알림", error.localizedDescription) }
+    _ = try await ssh.run("rm /tmp/failgroup")
+    inv = try await os.inventory()
+    check(inv.resources.map(\.name).sorted() == ["sjhan-server-group", "sjhan-vip-port"], "남은 그룹을 다시 찾을 수 있음", "\(inv.resources.map(\.name))")
+    try await os.delete(inv.environments["sjhan-engine"] ?? [])
+    // VIP 포트를 못 만들면 그룹도 남기지 않는다.
+    _ = try await ssh.run("echo sjhan-vip-port > /tmp/fail")
+    do { try await os.build(plan, rootPassword: nil) { _, _, _ in }; check(false, "VIP 실패") } catch {}
+    inv = try await os.inventory()
+    check(inv.resources.isEmpty, "VIP 실패 시 서버 그룹 정리", "\(inv.resources.map(\.name))")
     check(names(ports, vm1["nics"]) == ["sjhan-ops-port1", "sjhan-ovs-port1", "sjhan-ceph-port1"], "NIC 순서")
     check(names(vols, vm1["vols"]) == ["sjhan-os-vol1", "sjhan-data-vol1-1", "sjhan-data-vol1-2"], "디스크 순서")
     let ud = vm1["ud"] as? String ?? ""
@@ -138,17 +166,17 @@ func integration(_ port: Int) async throws {
 
     // 이미 있는 환경 하나 + 실패 → 이번 실행만 정리
     try await os.build(Plan(engine()), rootPassword: nil) { _, _, _ in }
-    _ = try await ssh.run("echo sjhan-master2-os-vol > /tmp/fail")
+    _ = try await ssh.run("echo sjhan-portal2-os-vol > /tmp/fail")
     let bp = Plan(portal())
     do { try await os.build(bp, rootPassword: nil) { _, _, _ in }; check(false, "portal 중간 실패") }
     catch { check(error.localizedDescription.contains("fake failure"), "portal 중간 실패", error.localizedDescription) }
     let n = try await os.deleteRun(bp.runID)
     inv = try await os.inventory()
-    check(n > 0 && inv.environments["sjhan-portal"] == nil && inv.environments["sjhan-engine"]?.count == 19, "실패한 실행만 정리", "\(n)")
+    check(n > 0 && inv.environments["sjhan-portal"] == nil && inv.environments["sjhan-engine"]?.count == 20, "실패한 실행만 정리", "\(n)")
     _ = try await ssh.run("rm /tmp/fail")
     try await os.build(Plan(portal()), rootPassword: nil) { _, _, _ in }
     inv = try await os.inventory()
-    check(inv.environments["sjhan-portal"]?.count == 13, "portal 전체 생성", "\(inv.environments["sjhan-portal"]?.count ?? 0)")
+    check(inv.environments["sjhan-portal"]?.count == 14, "portal 전체 생성", "\(inv.environments["sjhan-portal"]?.count ?? 0)")
 
     // 태그 없는 같은 이름은 지우지 않는다
     _ = try await ssh.run("source /root/contrabass-openrc; openstack port create --network net-ops -f json sjhan-engine-other")

@@ -9,7 +9,7 @@ struct ModeView: View {
             Text("무엇을 만들까요?").font(.title.bold())
             HStack(spacing: 20) {
                 card(.engine, "server.rack", "VM 3대\nVIP, ops, ovs, ceph(선택) 포트\nOS 볼륨과 데이터 볼륨")
-                card(.portal, "rectangle.stack", "VM 4대 (deploy 1, master 3)\nVIP와 VM별 포트\nOS 볼륨, 데이터 볼륨(선택)")
+                card(.portal, "rectangle.stack", "VM 4대 (deploy 1, portal 3)\nVIP와 VM별 포트\nOS 볼륨, 데이터 볼륨(선택)")
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -85,9 +85,15 @@ struct SpecForm: View {
                            badge: $0.format)
                 })
                 optional("가용 영역", $s.zone, inv.zones, "자동")
+                Picker(selection: $s.spread) {
+                    ForEach(Spread.allCases) { Text($0.title).tag($0) }
+                } label: {
+                    Text("호스트 분산 배치")
+                    Text(spreadHelp)
+                }
             }
             ForEach($s.groups) { $g in
-                Section(s.groups.count == 1 ? "VM 사양 (3대 공통)" : g.id == "deploy" ? "deploy 사양" : "master 사양 (3대 공통)") {
+                Section(s.groups.count == 1 ? "VM 사양 (3대 공통)" : g.id == "deploy" ? "deploy 사양" : "portal 사양 (3대 공통)") {
                     SearchPicker(label: "인스턴스 유형", selection: $g.flavorID, choices: inv.flavors.map {
                         Choice(id: $0.id, title: $0.name, detail: "vCPU \($0.vcpus), RAM \(($0.ram + 512) / 1024)GB")
                     })
@@ -120,6 +126,14 @@ struct SpecForm: View {
         }.formStyle(.grouped)
     }
 
+    private var spreadHelp: String {
+        let who = s.mode == .engine ? "VM 3대" : "portal 3대(deploy 제외)"
+        switch s.spread {
+        case .soft: return "\(who)를 서로 다른 컴퓨트 호스트에 놓습니다. 호스트가 모자라면 겹쳐서라도 만듭니다."
+        case .strict: return "\(who)를 서로 다른 컴퓨트 호스트에 놓습니다. 호스트가 3대보다 적으면 실패합니다."
+        case .off: return "호스트를 OpenStack이 알아서 고릅니다. 한곳에 몰릴 수 있습니다."
+        }
+    }
     private func size(_ label: String, _ v: Binding<Int>) -> some View {
         LabeledContent(label) {
             TextField(label, value: v, format: .number.grouping(.never)).labelsHidden().multilineTextAlignment(.trailing).frame(width: 80)
@@ -166,12 +180,13 @@ struct NetworkSection: View {
                     if n.role.isManagement {
                         Toggle(isOn: $n.allowVIP) {
                             Text("VIP를 allowed_address_pairs에 등록")
-                            Text(n.role == .portal ? "master 3대의 포트에 등록합니다." : "VM 3대의 ops 포트에 등록합니다.")
+                            Text(n.role == .portal ? "portal 3대의 포트에 등록합니다." : "VM 3대의 ops 포트에 등록합니다.")
                         }.toggleStyle(.checkbox)
                     }
                 }
                 if n.role.isManagement {
-                    TextField("VIP 고정 IP", text: $vip, prompt: Text("자동"))
+                    Toggle("비워 둔 IP는 자동 할당", isOn: $n.autoIP).toggleStyle(.checkbox)
+                    TextField("VIP 고정 IP", text: $vip, prompt: ipPrompt)
                     ipFields
                 } else if n.role.hasIP {
                     DisclosureGroup("고정 IP 지정 (비우면 자동)") { ipFields }
@@ -182,8 +197,9 @@ struct NetworkSection: View {
 }
 
 private extension NetworkSection {
+    var ipPrompt: Text { Text(n.autoIP ? "자동" : "입력 필요") }
     var ipFields: some View {
-        ForEach(vmNames.indices, id: \.self) { i in TextField("\(vmNames[i]) 고정 IP", text: $n.ips[i], prompt: Text("자동")) }
+        ForEach(vmNames.indices, id: \.self) { i in TextField("\(vmNames[i]) 고정 IP", text: $n.ips[i], prompt: ipPrompt) }
     }
 }
 
@@ -191,6 +207,7 @@ struct PlanList: View {
     let plan: Plan
     var body: some View {
         List {
+            if let g = plan.serverGroup { Section("서버 그룹") { row(g.name, g.policy.title) } }
             Section("VM \(plan.vms.count)개") { ForEach(plan.vms, id: \.name) { Text($0.name) } }
             Section("포트 \(plan.ports.count)개") { ForEach(plan.ports, id: \.name) { row($0.name, $0.role.hasIP ? $0.ip : "IP 없음") } }
             Section("볼륨 \(plan.volumes.count)개, 총 \(plan.totalGB)GB") { ForEach(plan.volumes, id: \.name) { row($0.name, "\($0.size)GB") } }
@@ -244,7 +261,7 @@ struct BuildView: View {
                 List(b.steps) { s in
                     HStack {
                         icon(s.status, running: b.running).frame(width: 18)
-                        Text(s.kind).foregroundStyle(.secondary).frame(width: 44, alignment: .leading)
+                        Text(s.kind).foregroundStyle(.secondary).frame(width: 60, alignment: .leading)
                         Text(s.id).textSelection(.enabled)
                         Spacer()
                         if case .failed(let e) = s.status { Text(e).foregroundStyle(.red).lineLimit(2).help(e) }

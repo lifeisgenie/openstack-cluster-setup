@@ -18,7 +18,7 @@ struct EnvironmentsView: View {
                     Section {
                         ForEach(envs[env]!) { r in
                             HStack {
-                                Text(r.kind.rawValue).foregroundStyle(.secondary).frame(width: 44, alignment: .leading)
+                                Text(r.kind.rawValue).foregroundStyle(.secondary).frame(width: 60, alignment: .leading)
                                 Text(r.name).textSelection(.enabled)
                                 Spacer()
                                 Text(r.ips.joined(separator: ", ")).textSelection(.enabled)
@@ -39,7 +39,7 @@ struct EnvironmentsView: View {
                 Button("삭제", role: .destructive) { if typed == env { m.delete(envs[env] ?? []) } }.disabled(typed != env)
                 Button("취소", role: .cancel) {}
             } message: { env in
-                Text("VM, 포트, 볼륨 \(envs[env]?.count ?? 0)개와 그 안의 데이터가 모두 지워지며 되돌릴 수 없습니다. 계속하려면 \(env)을(를) 입력하세요.")
+                Text("VM, 서버 그룹, 포트, 볼륨 \(envs[env]?.count ?? 0)개와 그 안의 데이터가 모두 지워지며 되돌릴 수 없습니다. 계속하려면 \(env)을(를) 입력하세요.")
             }
         }
     }

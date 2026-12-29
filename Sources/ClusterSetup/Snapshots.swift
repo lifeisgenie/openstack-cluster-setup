@@ -60,6 +60,8 @@ enum Snapshots {
                 try await shot("4-engine-incomplete")
                 m.spec!.imageID = "img1"; m.spec!.groups[0].flavorID = "f1"; m.spec!.groups[0].dataSizes = [100, 200]
                 m.spec!.networks[0].networkID = "net-ops"; m.spec!.networks[1].networkID = "net-ovs"
+                try await shot("5a-ops-empty", scroll: 760)
+                m.spec!.vipIP = "10.10.0.200"; m.spec!.networks[0].ips = ["10.10.0.201", "10.10.0.202", "10.10.0.203"]
                 try await shot("5-engine")
                 try await shot("5b-engine-ports", scroll: 760)
                 do {

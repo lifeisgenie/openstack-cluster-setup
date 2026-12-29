@@ -19,11 +19,13 @@ public struct Subnet: Identifiable, Hashable, Sendable {
     public var id, name, networkID, cidr: String
 }
 public struct Resource: Identifiable, Hashable, Sendable {
-    public enum Kind: String, Sendable { case server = "VM", port = "포트", volume = "볼륨" }
+    public enum Kind: String, Sendable { case server = "VM", group = "서버 그룹", port = "포트", volume = "볼륨" }
     public var kind: Kind
     public var id, name, status: String
     public var ips: [String] = []
     public var env: String?, run: String?, vm: String?
+    /// VIP 포트에 적어 둔, 함께 만든 서버 그룹의 ID
+    public var group: String?
     /// 지금 쓰는 프로젝트의 것인지. admin은 다른 프로젝트의 포트까지 보인다.
     public var own = true
 }
@@ -50,6 +52,7 @@ public struct Inventory: Sendable {
 
     static let resourceQueries: [(key: String, args: String)] = [
         ("server", "server list --long"), ("port", "port list --long"), ("volume", "volume list --long"),
+        ("server group", "server group list"),
         ("own port", "port list --project \"$OCS_PROJECT\" -c ID"),
     ]
     static let queries: [(key: String, args: String)] = [
@@ -59,7 +62,7 @@ public struct Inventory: Sendable {
         ("project", "project list --my-projects"),
     ] + resourceQueries
     /// 이것들이 실패하면 진행할 수 없다. 기존 리소스를 못 읽으면 이름 중복 검사가 무의미해진다.
-    static let required: Set<String> = ["flavor", "image", "network", "server", "port", "volume", "own port"]
+    static let required: Set<String> = ["flavor", "image", "network", "server", "port", "volume", "server group", "own port"]
 
     /// CLI가 느리므로 4개씩 동시에 조회하는 스크립트
     static func script(_ qs: [(key: String, args: String)]) -> String {
@@ -127,15 +130,22 @@ public struct Inventory: Sendable {
         let ownPorts = Set((r["own port"] ?? []).map { str($0["ID"]) })
         func make(_ k: Resource.Kind, _ row: [String: Any], _ meta: Any?, _ ips: Any?) -> Resource {
             Resource(kind: k, id: str(row["ID"]), name: str(row["Name"]), status: str(row["Status"]), ips: findIPs(ips),
-                     env: tag(meta, Commands.envKey), run: tag(meta, Commands.runKey), vm: tag(meta, Commands.vmKey))
+                     env: tag(meta, Commands.envKey), run: tag(meta, Commands.runKey), vm: tag(meta, Commands.vmKey), group: tag(meta, Commands.groupKey))
         }
+        let ports = (r["port"] ?? []).map { row in
+            var p = make(.port, row, row["Tags"], row["Fixed IP Addresses"])
+            // 다른 프로젝트의 포트는 IP 중복 검사에만 쓴다. 환경 목록이나 삭제 대상이 되면 안 된다.
+            if !ownPorts.contains(p.id) { p.own = false; p.env = nil; p.run = nil; p.vm = nil; p.group = nil }
+            return p
+        }
+        let owner = Dictionary(ports.compactMap { p in p.group.map { ($0, p) } }, uniquingKeysWith: { a, _ in a })
         return (r["server"] ?? []).map { make(.server, $0, $0["Properties"], $0["Networks"]) }
-            + (r["port"] ?? []).map { row in
-                var p = make(.port, row, row["Tags"], row["Fixed IP Addresses"])
-                // 다른 프로젝트의 포트는 IP 중복 검사에만 쓴다. 환경 목록이나 삭제 대상이 되면 안 된다.
-                if !ownPorts.contains(p.id) { p.own = false; p.env = nil; p.run = nil; p.vm = nil }
-                return p
+            + (r["server group"] ?? []).map { row in
+                var g = make(.group, row, nil, nil)
+                if let p = owner[g.id] { g.env = p.env; g.run = p.run }
+                return g
             }
+            + ports
             + (r["volume"] ?? []).map { make(.volume, $0, $0["Properties"], nil) }
     }
 
@@ -177,7 +187,7 @@ public struct Inventory: Sendable {
     }
 
     public var environments: [String: [Resource]] {
-        let kinds: [Resource.Kind] = [.server, .port, .volume]
+        let kinds: [Resource.Kind] = [.server, .group, .port, .volume]
         return Dictionary(grouping: resources.filter { $0.env != nil }, by: { $0.env! }).mapValues { rs in
             kinds.flatMap { k in rs.filter { $0.kind == k }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
         }
@@ -192,7 +202,7 @@ public struct Inventory: Sendable {
         else if !SetupSpec.isValidOwner(s.owner) { e.append("소유자 이름은 영문 소문자만 쓸 수 있습니다 (최대 30자).") }
         if s.imageID == nil { e.append("이미지를 선택하세요.") }
         for g in s.groups {
-            let label = s.groups.count > 1 ? "\(g.id) " : ""
+            let label = s.groups.count > 1 ? (g.id == "master" ? "portal " : "\(g.id) ") : ""
             if g.flavorID == nil { e.append("\(label)인스턴스 유형을 선택하세요.") }
             if g.osSize < 1 || g.dataSizes.contains(where: { $0 < 1 }) { e.append("\(label)볼륨 크기는 1GB 이상이어야 합니다.") }
             if g.dataSizes.count > SetupSpec.maxDataVolumes { e.append("\(label)데이터 볼륨은 VM당 \(SetupSpec.maxDataVolumes)개까지입니다.") }
@@ -202,7 +212,11 @@ public struct Inventory: Sendable {
             guard let net = n.networkID else { e.append("\(n.role.title) 네트워크를 선택하세요."); continue }
             guard n.role.hasIP else { continue }
             let cidrs = subnets.filter { $0.networkID == net && (n.subnetID == nil || $0.id == n.subnetID) }.map(\.cidr)
-            for ip in (n.role.isManagement ? [s.vipIP] : []) + n.ips where !ip.isEmpty {
+            let ips = (n.role.isManagement ? [s.vipIP] : []) + n.ips
+            if !n.autoIP, case let left = ips.filter(\.isEmpty).count, left > 0 {
+                e.append("\(n.role.title) 고정 IP를 입력하세요 (\(left)개 남음).")
+            }
+            for ip in ips where !ip.isEmpty {
                 if IPv4.parse(ip) == nil { e.append("\(ip): IP 형식이 아닙니다.") }
                 else if !cidrs.contains(where: { IPv4.contains(cidr: $0, ip: ip) }) {
                     e.append("\(ip): \(n.role.title)에서 고른 네트워크의 서브넷 범위가 아닙니다.")
@@ -215,6 +229,7 @@ public struct Inventory: Sendable {
             let have = Set(resources.filter { $0.kind == k && $0.own }.map(\.name))
             for n in names where have.contains(n) { e.append("\(n): 같은 이름의 \(k.rawValue)이(가) 이미 있습니다.") }
         }
+        if let g = plan.serverGroup { clash(.group, [g.name]) }
         clash(.server, plan.vms.map(\.name)); clash(.port, plan.ports.map(\.name)); clash(.volume, plan.volumes.map(\.name))
 
         func quota(_ label: String, _ max: String, _ usedKey: String, _ need: Int) {
@@ -224,6 +239,7 @@ public struct Inventory: Sendable {
         }
         let fl = plan.vms.compactMap { vm in flavors.first { $0.id == vm.flavorID } }
         quota("VM", "maxTotalInstances", "totalInstancesUsed", plan.vms.count)
+        if plan.serverGroup != nil { quota("서버 그룹", "maxServerGroups", "totalServerGroupsUsed", 1) }
         quota("vCPU", "maxTotalCores", "totalCoresUsed", fl.map(\.vcpus).reduce(0, +))
         quota("RAM(MB)", "maxTotalRAMSize", "totalRAMUsed", fl.map(\.ram).reduce(0, +))
         quota("볼륨", "maxTotalVolumes", "totalVolumesUsed", plan.volumes.count)

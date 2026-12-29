@@ -33,7 +33,14 @@ public struct NetworkSpec: Codable, Identifiable, Equatable, Sendable {
     public var ips: [String]
     /// 관리망에서만 쓴다. port security가 켜져 있을 때 VIP를 VM 포트의 allowed_address_pairs에 등록할지.
     public var allowVIP = true
+    /// 비워 둔 IP를 자동 할당할지. ops는 IP를 정해 두고 쓰므로 직접 입력이 기본이다.
+    public var autoIP: Bool
     public var id: String { role.rawValue }
+
+    public init(role: Role, enabled: Bool = true, portSecurity: Bool, ips: [String]) {
+        self.role = role; self.enabled = enabled; self.portSecurity = portSecurity; self.ips = ips
+        autoIP = role != .ops
+    }
 }
 
 extension NetworkSpec {
@@ -48,6 +55,7 @@ extension NetworkSpec {
         securityGroupID = try c.decodeIfPresent(String.self, forKey: .securityGroupID)
         ips = try c.decode([String].self, forKey: .ips)
         allowVIP = try c.decodeIfPresent(Bool.self, forKey: .allowVIP) ?? true
+        autoIP = try c.decodeIfPresent(Bool.self, forKey: .autoIP) ?? (role != .ops)
     }
 }
 
@@ -59,12 +67,26 @@ public struct GroupSpec: Codable, Identifiable, Equatable, Sendable {
     public var dataSizes: [Int]
 }
 
+/// VM을 서로 다른 컴퓨트 호스트에 나눠 놓는 방법 (Nova 서버 그룹 정책)
+public enum Spread: String, Codable, CaseIterable, Identifiable, Sendable {
+    case soft = "soft-anti-affinity", strict = "anti-affinity", off
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .soft: return "가능하면 분산"
+        case .strict: return "반드시 분산"
+        case .off: return "사용 안 함"
+        }
+    }
+}
+
 public struct SetupSpec: Codable, Equatable, Sendable {
     public var mode: Mode
     public var owner = ""
     public var imageID: String?
     public var keypair: String?
     public var zone: String?
+    public var spread = Spread.soft
     public var osVolumeType: String?
     public var dataVolumeType: String?
     public var configDrive = false
@@ -100,8 +122,8 @@ public struct SetupSpec: Codable, Equatable, Sendable {
     /// VM 순서대로 (VM 이름, 묶음 id)
     public var vmNames: [(name: String, group: String)] {
         switch mode {
-        case .engine: return (1...3).map { ("\(owner)-engine-vm\($0)", "vm") }
-        case .portal: return [("\(owner)-deploy", "deploy")] + (1...3).map { ("\(owner)-master\($0)", "master") }
+        case .engine: return (1...3).map { ("\(owner)-engine\($0)", "vm") }
+        case .portal: return [("\(owner)-deploy", "deploy")] + (1...3).map { ("\(owner)-portal\($0)", "master") }
         }
     }
 
@@ -110,7 +132,31 @@ public struct SetupSpec: Codable, Equatable, Sendable {
     }
 }
 
+extension SetupSpec {
+    /// 이전 버전이 저장한 설정에는 나중에 생긴 항목이 없으므로 기본값으로 채운다.
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        mode = try c.decode(Mode.self, forKey: .mode)
+        owner = try c.decode(String.self, forKey: .owner)
+        imageID = try c.decodeIfPresent(String.self, forKey: .imageID)
+        keypair = try c.decodeIfPresent(String.self, forKey: .keypair)
+        zone = try c.decodeIfPresent(String.self, forKey: .zone)
+        spread = try c.decodeIfPresent(Spread.self, forKey: .spread) ?? .soft
+        osVolumeType = try c.decodeIfPresent(String.self, forKey: .osVolumeType)
+        dataVolumeType = try c.decodeIfPresent(String.self, forKey: .dataVolumeType)
+        configDrive = try c.decode(Bool.self, forKey: .configDrive)
+        vipIP = try c.decode(String.self, forKey: .vipIP)
+        networks = try c.decode([NetworkSpec].self, forKey: .networks)
+        groups = try c.decode([GroupSpec].self, forKey: .groups)
+    }
+}
+
 // MARK: - 생성 계획
+
+public struct ServerGroupPlan: Equatable, Sendable {
+    public var name: String
+    public var policy: Spread
+}
 
 public struct PortPlan: Equatable, Sendable {
     public var name: String
@@ -137,11 +183,14 @@ public struct VMPlan: Equatable, Sendable {
     public var ports: [PortPlan]
     public var osVolume: VolumePlan
     public var dataVolumes: [VolumePlan]
+    /// 서버 그룹에 넣어 다른 VM과 떨어뜨릴지
+    public var spread = false
 }
 
 public struct Plan: Sendable {
     public var env: String
     public var runID: String
+    public var serverGroup: ServerGroupPlan?
     public var vip: PortPlan
     public var vms: [VMPlan]
     public var keypair: String?
@@ -151,7 +200,7 @@ public struct Plan: Sendable {
     public var ports: [PortPlan] { [vip] + vms.flatMap(\.ports) }
     public var volumes: [VolumePlan] { vms.flatMap { [$0.osVolume] + $0.dataVolumes } }
     public var totalGB: Int { volumes.map(\.size).reduce(0, +) }
-    public var resourceCount: Int { ports.count + volumes.count + vms.count }
+    public var resourceCount: Int { ports.count + volumes.count + vms.count + (serverGroup == nil ? 0 : 1) }
 
     /// 선택이 덜 된 항목은 빈 값으로 두고 이름을 미리 볼 수 있게 한다. 실행 전에는 반드시 `validate`를 통과해야 한다.
     public init(_ s: SetupSpec, runID: String = String(UUID().uuidString.prefix(8)).lowercased()) {
@@ -162,7 +211,9 @@ public struct Plan: Sendable {
         keypair = s.keypair
         zone = s.zone
         configDrive = s.configDrive
-        vip = PortPlan(name: "\(s.mode == .engine ? s.owner : s.envName)-vip-port", role: mgmt?.role ?? .ops,
+        let prefix = s.mode == .engine ? s.owner : s.envName
+        serverGroup = s.spread == .off ? nil : ServerGroupPlan(name: "\(prefix)-server-group", policy: s.spread)
+        vip = PortPlan(name: "\(prefix)-vip-port", role: mgmt?.role ?? .ops,
                        networkID: mgmt?.networkID ?? "", subnetID: mgmt?.subnetID, ip: s.vipIP,
                        portSecurity: mgmt?.portSecurity ?? true, securityGroupID: mgmt?.securityGroupID)
         vms = s.vmNames.enumerated().map { i, vm in
@@ -182,14 +233,16 @@ public struct Plan: Sendable {
                              subnetID: $0.role.hasIP ? $0.subnetID : nil,
                              ip: $0.role.hasIP && $0.ips.indices.contains(i) ? $0.ips[i] : "",
                              portSecurity: $0.portSecurity, securityGroupID: $0.securityGroupID, vmName: vm.name,
-                             // VIP를 넘겨받는 VM만: Engine 전체, Portal은 master만
+                             // VIP를 넘겨받는 VM만: Engine 전체, Portal은 portal1~3만
                              allowVIP: $0.allowVIP && $0.role.isManagement && vm.group != "deploy")
                 },
                 osVolume: VolumePlan(name: s.mode == .engine ? "\(s.owner)-os-vol\(n)" : "\(vm.name)-os-vol",
                                      size: g.osSize, imageID: s.imageID ?? "", type: s.osVolumeType),
                 dataVolumes: g.dataSizes.enumerated().map {
                     VolumePlan(name: dataName($0.offset), size: $0.element, imageID: nil, type: s.dataVolumeType)
-                })
+                },
+                // deploy는 이중화 대상이 아니라서 호스트 하나를 더 차지하게 하지 않는다.
+                spread: s.spread != .off && vm.group != "deploy")
         }
     }
 }
@@ -197,9 +250,15 @@ public struct Plan: Sendable {
 // MARK: - 명령 생성 (미리보기와 실제 실행이 같은 함수를 쓴다)
 
 public enum Commands {
-    public static let envKey = "ocs_env", runKey = "ocs_run", vmKey = "ocs_vm"
+    public static let envKey = "ocs_env", runKey = "ocs_run", vmKey = "ocs_vm", groupKey = "ocs_group"
 
-    public static func port(_ p: PortPlan, plan: Plan, vipIP: String?) -> [String] {
+    /// soft-anti-affinity는 compute API 2.15부터 있는데 CLI 기본값은 2.1이다.
+    public static func serverGroup(_ g: ServerGroupPlan) -> [String] {
+        ["openstack", "--os-compute-api-version", "2.15", "server", "group", "create", "--policy", g.policy.rawValue, "-f", "json", g.name]
+    }
+
+    /// 서버 그룹에는 태그를 달 수 없어서, 이 앱이 만든 그룹의 ID를 VIP 포트의 태그(`groupID`)로 남긴다.
+    public static func port(_ p: PortPlan, plan: Plan, vipIP: String?, groupID: String? = nil) -> [String] {
         var a = ["openstack", "port", "create", "--network", p.networkID]
         if !p.role.hasIP {
             a.append("--no-fixed-ip")
@@ -217,6 +276,7 @@ public enum Commands {
         }
         a += ["--tag", "\(envKey)=\(plan.env)", "--tag", "\(runKey)=\(plan.runID)"]
         if let vm = p.vmName, p.role.isManagement { a += ["--tag", "\(vmKey)=\(vm)"] }
+        if let groupID { a += ["--tag", "\(groupKey)=\(groupID)"] }
         return a + ["-f", "json", p.name]
     }
 
@@ -236,6 +296,7 @@ public enum Commands {
         for p in ports ?? vm.ports { a += ["--nic", "port-id=\(id(p.name))"] }
         if let k = plan.keypair { a += ["--key-name", k] }
         if let z = plan.zone { a += ["--availability-zone", z] }
+        if vm.spread, let g = plan.serverGroup { a += ["--hint", "group=\(id(g.name))"] }
         if plan.configDrive { a += ["--config-drive", "true"] }
         if let userData { a += ["--user-data", userData] }
         return a + ["--property", "\(envKey)=\(plan.env)", "--property", "\(runKey)=\(plan.runID)", "-f", "json", vm.name]
@@ -243,7 +304,10 @@ public enum Commands {
 
     public static func preview(_ plan: Plan, withPassword: Bool) -> [String] {
         let vip = plan.vip.ip.isEmpty ? "<VIP>" : plan.vip.ip
-        return plan.ports.map { Shell.join(port($0, plan: plan, vipIP: vip)) }
+        let group = plan.serverGroup.map { "<\($0.name)>" }
+        return (plan.serverGroup.map { [Shell.join(serverGroup($0))] } ?? [])
+            + [Shell.join(port(plan.vip, plan: plan, vipIP: vip, groupID: group))]
+            + plan.ports.dropFirst().map { Shell.join(port($0, plan: plan, vipIP: vip)) }
             + plan.volumes.map { Shell.join(volume($0, plan: plan)) }
             + plan.vms.map { Shell.join(server($0, plan: plan, userData: withPassword ? "<cloud-init>" : nil) { "<\($0)>" }) }
     }
